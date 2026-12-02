@@ -1,0 +1,31 @@
+# Web Framework
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+
+# Database
+sqlalchemy>=2.0.35
+aiosqlite>=0.20.0
+
+# AI & Embeddings
+google-generativeai>=0.8.0
+sentence-transformers>=3.0.0
+langdetect>=1.0.9
+
+# Vector Search
+faiss-cpu>=1.8.0
+numpy>=1.26.0
+
+# PDF Processing
+pymupdf>=1.24.0
+pdfplumber>=0.11.0
+Pillow>=10.0.0
+
+# Keyword Search
+rank-bm25>=0.2.2
+
+# Utilities
+python-dotenv>=1.0.0
+aiofiles>=24.1.0
