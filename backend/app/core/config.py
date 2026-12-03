@@ -132,12 +132,6 @@ class Settings:
         self.smtp_from_name: str = os.getenv("SMTP_FROM_NAME", "GR Sarthi (MahaGR)")
         self.smtp_use_tls: bool = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
 
-        # --- SMS (Twilio) ---
-        self.sms_provider: str = os.getenv("SMS_PROVIDER", "twilio").lower()
-        self.twilio_account_sid: str = os.getenv("TWILIO_ACCOUNT_SID", "")
-        self.twilio_auth_token: str = os.getenv("TWILIO_AUTH_TOKEN", "")
-        self.twilio_from_number: str = os.getenv("TWILIO_FROM_NUMBER", "")
-
         # --- Google OAuth 2.0 / OIDC ---
         self.google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "")
         self.google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")

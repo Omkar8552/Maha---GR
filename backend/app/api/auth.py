@@ -8,7 +8,7 @@ import logging
 import secrets
 import urllib.parse
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -58,8 +58,8 @@ OAUTH_STATE_COOKIE = "gr_sarthi_oauth_state"
 class SignupRequest(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=120)
     email: str = Field(..., min_length=5, max_length=255)
-    phone_number: str = Field(..., min_length=6, max_length=24)
-    country_code: str = Field(default="+91", max_length=8)
+    phone_number: Optional[str] = Field(default=None, max_length=24)
+    country_code: Optional[str] = Field(default="+91", max_length=8)
     password: str = Field(..., min_length=8, max_length=128)
     confirm_password: str = Field(..., min_length=8, max_length=128)
 
@@ -72,14 +72,12 @@ class LoginRequest(BaseModel):
 
 class OTPRequestSchema(BaseModel):
     identifier: str = Field(..., min_length=5, max_length=255)
-    channel: str = Field(..., pattern="^(email|sms)$")
-    country_code: str = Field(default="+91", max_length=8)
+    channel: Literal["email"] = "email"
 
 
 class OTPVerifySchema(BaseModel):
     identifier: str = Field(..., min_length=5, max_length=255)
-    channel: str = Field(..., pattern="^(email|sms)$")
-    country_code: str = Field(default="+91", max_length=8)
+    channel: Literal["email"] = "email"
     otp_code: str = Field(..., min_length=4, max_length=10)
     remember_me: bool = False
 
@@ -114,7 +112,6 @@ async def auth_capabilities():
         "google_client_id": settings.google_client_id or None,
         "google_oauth_code_enabled": bool(settings.google_client_id and settings.google_client_secret),
         "email_otp_enabled": bool(settings.smtp_host and settings.smtp_user and settings.smtp_password),
-        "sms_otp_enabled": bool(settings.twilio_account_sid and settings.twilio_auth_token and settings.twilio_from_number),
         "otp_expiry_minutes": settings.otp_expiry_minutes,
         "otp_resend_cooldown_seconds": settings.otp_resend_cooldown_seconds,
     }
@@ -137,16 +134,17 @@ async def signup(
         raise HTTPException(status_code=422, detail="Please enter your full name.")
 
     email = validate_email_format(req.email)
-    phone = normalize_phone_number(req.phone_number, req.country_code)
+    phone: Optional[str] = None
+    if req.phone_number and req.phone_number.strip():
+        phone = normalize_phone_number(req.phone_number, req.country_code or "+91")
 
     if req.password != req.confirm_password:
         raise HTTPException(status_code=422, detail="Passwords do not match.")
     validate_password_strength(req.password)
 
-    # Prevent duplicate account registration by email or phone
-    existing = await session.execute(
-        select(User).where(or_(User.email == email, User.phone_number == phone))
-    )
+    # Prevent duplicate account registration
+    dup_filter = or_(User.email == email, User.phone_number == phone) if phone else (User.email == email)
+    existing = await session.execute(select(User).where(dup_filter))
     dup = existing.scalars().first()
     if dup:
         if dup.email == email:
@@ -224,7 +222,7 @@ async def login_with_password(
     }
 
 
-# ── OTP Authentication (Email & Mobile SMS) ──────────────────────────
+# ── Email OTP Authentication ──────────────────────────────────────────
 
 @router.post("/otp/request")
 async def request_otp(
@@ -235,27 +233,23 @@ async def request_otp(
     ip = get_client_ip(request)
     check_auth_rate_limit("otp_req_ip", ip, max_attempts=15, window_seconds=300)
 
-    if req.channel == "email":
-        destination = validate_email_format(req.identifier)
-        user_res = await session.execute(select(User).where(User.email == destination))
-    else:
-        destination = normalize_phone_number(req.identifier, req.country_code)
-        user_res = await session.execute(select(User).where(User.phone_number == destination))
+    destination = validate_email_format(req.identifier)
+    user_res = await session.execute(select(User).where(User.email == destination))
 
     check_auth_rate_limit("otp_req_dest", destination, max_attempts=8, window_seconds=300)
     user = user_res.scalar_one_or_none()
 
-    await issue_and_deliver_otp(session, destination, req.channel, user, purpose="login")
+    await issue_and_deliver_otp(session, destination, "email", user, purpose="login")
     await session.commit()
 
     # Non-enumerating generic response
     return {
         "status": "success",
-        "channel": req.channel,
+        "channel": "email",
         "masked_destination": mask_destination(destination),
         "expires_in_seconds": settings.otp_expiry_minutes * 60,
         "cooldown_seconds": settings.otp_resend_cooldown_seconds,
-        "message": "If an account matches this destination, a 6-digit verification code has been sent.",
+        "message": "If an account matches this email address, a 6-digit verification code has been sent.",
     }
 
 
@@ -269,14 +263,10 @@ async def verify_otp_login(
     ip = get_client_ip(request)
     check_auth_rate_limit("otp_verify_ip", ip, max_attempts=20, window_seconds=300)
 
-    if req.channel == "email":
-        destination = validate_email_format(req.identifier)
-    else:
-        destination = normalize_phone_number(req.identifier, req.country_code)
-
+    destination = validate_email_format(req.identifier)
     check_auth_rate_limit("otp_verify_dest", destination, max_attempts=10, window_seconds=300)
 
-    user = await verify_otp_code(session, destination, req.channel, req.otp_code, purpose="login")
+    user = await verify_otp_code(session, destination, "email", req.otp_code, purpose="login")
     access_token, csrf_token = await create_user_session(
         session, user, request, response, remember_me=req.remember_me
     )

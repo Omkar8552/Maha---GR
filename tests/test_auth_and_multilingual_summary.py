@@ -194,24 +194,43 @@ async def test_auth_signup_login_csrf_and_logout_lifecycle():
 
 
 @pytest.mark.asyncio
-async def test_otp_email_sms_security_and_forgot_password_reset():
+async def test_email_otp_security_sms_removed_and_forgot_password_reset():
     await init_db()
     uid = uuid.uuid4().hex[:8]
     email = f"otp_user_{uid}@example.com"
+    email_no_phone = f"nophone_{uid}@example.com"
     phone = f"96{int(uid, 16) % 100000000:08d}"
     created_ids: list[int] = []
     sent_emails: list[dict] = []
-    sent_sms: list[dict] = []
 
     def fake_email_send(to_email: str, subject: str, text_body: str, html_body: str) -> None:
         sent_emails.append({"to": to_email, "subject": subject, "text": text_body})
 
-    def fake_sms_send(to_phone: str, body: str) -> None:
-        sent_sms.append({"to": to_phone, "body": body})
-
     transport = ASGITransport(app=app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            # Verify /api/auth/config omits removed sms_otp_enabled field
+            cfg_res = await ac.get("/api/auth/config")
+            assert cfg_res.status_code == 200
+            cfg_data = cfg_res.json()
+            assert "sms_otp_enabled" not in cfg_data
+            assert "google_enabled" in cfg_data
+            assert "email_otp_enabled" in cfg_data
+            assert "otp_expiry_minutes" in cfg_data
+
+            # Signup works without phone_number (optional field)
+            up_no_phone = await ac.post(
+                "/api/auth/signup",
+                json={
+                    "full_name": "Email Only Citizen",
+                    "email": email_no_phone,
+                    "password": "StrongPassword@123",
+                    "confirm_password": "StrongPassword@123",
+                },
+            )
+            assert up_no_phone.status_code == 201
+            created_ids.append(up_no_phone.json()["user"]["id"])
+
             up = await ac.post(
                 "/api/auth/signup",
                 json={
@@ -229,13 +248,9 @@ async def test_otp_email_sms_security_and_forgot_password_reset():
 
             with (
                 patch("app.core.otp_service._send_email_sync", side_effect=fake_email_send),
-                patch("app.core.otp_service._send_sms_twilio_sync", side_effect=fake_sms_send),
                 patch.object(settings, "smtp_host", "smtp.test.local"),
                 patch.object(settings, "smtp_user", "noreply@test.local"),
                 patch.object(settings, "smtp_password", "secret"),
-                patch.object(settings, "twilio_account_sid", "ACTEST123"),
-                patch.object(settings, "twilio_auth_token", "TESTAUTH"),
-                patch.object(settings, "twilio_from_number", "+15005550006"),
             ):
                 # 1. Request Email OTP
                 req1 = await ac.post(
@@ -288,25 +303,18 @@ async def test_otp_email_sms_security_and_forgot_password_reset():
                 )
                 assert reuse_otp.status_code == 401
 
-                # 6. SMS OTP works via mobile number + country code
+                # 6. SMS OTP channel is rejected (422 validation error)
                 sms_req = await ac.post(
                     "/api/auth/otp/request",
-                    json={"identifier": phone, "channel": "sms", "country_code": "+91"},
+                    json={"identifier": phone, "channel": "sms"},
                 )
-                assert sms_req.status_code == 200
-                assert len(sent_sms) == 1
-                sms_code = re.search(r"\b(\d{6})\b", sent_sms[0]["body"]).group(1)
+                assert sms_req.status_code == 422
+
                 sms_ver = await ac.post(
                     "/api/auth/otp/verify",
-                    json={
-                        "identifier": phone,
-                        "channel": "sms",
-                        "country_code": "+91",
-                        "otp_code": sms_code,
-                    },
+                    json={"identifier": phone, "channel": "sms", "otp_code": "123456"},
                 )
-                assert sms_ver.status_code == 200
-                assert sms_ver.json()["user"]["is_phone_verified"] is True
+                assert sms_ver.status_code == 422
 
                 # 7. Forgot Password + Reset Password invalidates token & old sessions
                 fp_res = await ac.post("/api/auth/forgot-password", json={"email": email})

@@ -11,7 +11,6 @@ export interface AuthUser {
   auth_provider?: string;
   avatar_url?: string | null;
   is_email_verified?: boolean;
-  is_phone_verified?: boolean;
   preferences?: {
     preferred_language?: string;
     dark_mode?: boolean;
@@ -26,7 +25,6 @@ export interface AuthCapabilities {
   google_client_id: string | null;
   google_oauth_code_enabled: boolean;
   email_otp_enabled: boolean;
-  sms_otp_enabled: boolean;
   otp_expiry_minutes: number;
   otp_resend_cooldown_seconds: number;
 }
@@ -191,7 +189,6 @@ export async function fetchAuthConfig(): Promise<AuthCapabilities> {
       google_client_id: null,
       google_oauth_code_enabled: false,
       email_otp_enabled: false,
-      sms_otp_enabled: false,
       otp_expiry_minutes: 5,
       otp_resend_cooldown_seconds: 60,
     };
@@ -202,8 +199,8 @@ export async function fetchAuthConfig(): Promise<AuthCapabilities> {
 export async function signupUser(payload: {
   full_name: string;
   email: string;
-  phone_number: string;
-  country_code: string;
+  phone_number?: string;
+  country_code?: string;
   password: string;
   confirm_password: string;
 }): Promise<{ user: AuthUser; message: string }> {
@@ -234,8 +231,7 @@ export async function loginWithPassword(payload: {
 
 export async function requestOtp(payload: {
   identifier: string;
-  channel: "email" | "sms";
-  country_code?: string;
+  channel?: "email";
 }): Promise<{
   masked_destination: string;
   expires_in_seconds: number;
@@ -245,7 +241,7 @@ export async function requestOtp(payload: {
   const res = await apiFetch("/api/auth/otp/request", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ identifier: payload.identifier, channel: "email" }),
     suppressUnauthorizedEvent: true,
   });
   if (!res.ok) throw new Error(await parseError(res, "Could not send verification code"));
@@ -254,15 +250,19 @@ export async function requestOtp(payload: {
 
 export async function verifyOtp(payload: {
   identifier: string;
-  channel: "email" | "sms";
-  country_code?: string;
+  channel?: "email";
   otp_code: string;
   remember_me?: boolean;
 }): Promise<{ user: AuthUser }> {
   const res = await apiFetch("/api/auth/otp/verify", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      identifier: payload.identifier,
+      channel: "email",
+      otp_code: payload.otp_code,
+      remember_me: payload.remember_me ?? false,
+    }),
     suppressUnauthorizedEvent: true,
   });
   if (!res.ok) throw new Error(await parseError(res, "Invalid or expired OTP"));

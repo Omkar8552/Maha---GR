@@ -139,7 +139,6 @@ export default function ProfilePage() {
               <span className="inline-flex items-center gap-1">
                 <Phone size={12} />
                 {user.phone_number}
-                {user.is_phone_verified && <CheckCircle2 size={12} className="text-emerald-500" />}
               </span>
             )}
           </div>

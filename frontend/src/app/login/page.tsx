@@ -6,7 +6,6 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   Mail,
   Lock,
-  Phone,
   Eye,
   EyeOff,
   Sun,
@@ -47,15 +46,6 @@ declare global {
     };
   }
 }
-
-const COUNTRY_CODES = [
-  { code: "+91", label: "IN (+91)" },
-  { code: "+1", label: "US (+1)" },
-  { code: "+44", label: "UK (+44)" },
-  { code: "+971", label: "UAE (+971)" },
-  { code: "+65", label: "SG (+65)" },
-  { code: "+61", label: "AU (+61)" },
-];
 
 function GoogleMark() {
   return (
@@ -99,10 +89,8 @@ function LoginPageInner() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
 
-  // OTP Login State
-  const [otpChannel, setOtpChannel] = useState<"email" | "sms">("email");
-  const [otpIdentifier, setOtpIdentifier] = useState("");
-  const [otpCountryCode, setOtpCountryCode] = useState("+91");
+  // Email OTP Login State
+  const [otpEmail, setOtpEmail] = useState("");
   const [otpStep, setOtpStep] = useState<"request" | "verify">("request");
   const [otpCode, setOtpCode] = useState("");
   const [maskedDest, setMaskedDest] = useState("");
@@ -154,7 +142,7 @@ function LoginPageInner() {
     }
   }, [authConfig, nextUrl, router, setAuthenticatedUser]);
 
-  // Countdown timer for OTP resend
+  // Countdown timer for Email OTP resend
   useEffect(() => {
     if (cooldown <= 0) return;
     const timer = setInterval(() => {
@@ -190,27 +178,22 @@ function LoginPageInner() {
     if (e) e.preventDefault();
     setError(null);
     setOtpNotice(null);
-    if (!otpIdentifier.trim()) {
-      setError(
-        otpChannel === "email"
-          ? "Please enter your registered email address."
-          : "Please enter your registered mobile number."
-      );
+    if (!otpEmail.trim()) {
+      setError("Please enter your registered email address.");
       return;
     }
     setSubmitting(true);
     try {
       const res = await requestOtp({
-        identifier: otpIdentifier.trim(),
-        channel: otpChannel,
-        country_code: otpCountryCode,
+        identifier: otpEmail.trim(),
+        channel: "email",
       });
       setMaskedDest(res.masked_destination);
       setCooldown(res.cooldown_seconds || 60);
       setOtpNotice(res.message);
       setOtpStep("verify");
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to dispatch OTP.");
+      setError(err instanceof Error ? err.message : "Failed to dispatch email verification code.");
     } finally {
       setSubmitting(false);
     }
@@ -226,9 +209,8 @@ function LoginPageInner() {
     setSubmitting(true);
     try {
       const res = await verifyOtp({
-        identifier: otpIdentifier.trim(),
-        channel: otpChannel,
-        country_code: otpCountryCode,
+        identifier: otpEmail.trim(),
+        channel: "email",
         otp_code: otpCode.trim(),
         remember_me: rememberMe,
       });
@@ -330,7 +312,7 @@ function LoginPageInner() {
               }`}
             >
               <KeyRound size={13} />
-              <span>OTP Sign In</span>
+              <span>Email OTP</span>
             </button>
           </div>
 
@@ -420,98 +402,28 @@ function LoginPageInner() {
             </form>
           )}
 
-          {/* Option B: OTP Authentication */}
+          {/* Option B: Email OTP Authentication */}
           {authMode === "otp" && (
             <div className="space-y-4">
               {otpStep === "request" ? (
                 <form onSubmit={handleRequestOtp} className="space-y-4">
-                  {/* Channel selector */}
-                  <div className="flex gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOtpChannel("email");
-                        setOtpIdentifier("");
-                        setError(null);
-                      }}
-                      className={`flex-1 py-2 px-3 rounded-xl border font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                        otpChannel === "email"
-                          ? "border-[#f97316] bg-[#f97316]/10 text-[#f97316]"
-                          : "border-border text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      <Mail size={14} />
-                      <span>Email OTP</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOtpChannel("sms");
-                        setOtpIdentifier("");
-                        setError(null);
-                      }}
-                      className={`flex-1 py-2 px-3 rounded-xl border font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                        otpChannel === "sms"
-                          ? "border-[#f97316] bg-[#f97316]/10 text-[#f97316]"
-                          : "border-border text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      <Phone size={14} />
-                      <span>Mobile SMS OTP</span>
-                    </button>
+                  <div className="space-y-1.5">
+                    <label htmlFor="otp-email" className="text-xs font-semibold text-foreground block">
+                      Registered Email Address
+                    </label>
+                    <div className="relative flex items-center">
+                      <Mail size={15} className="absolute left-3 text-muted-foreground" />
+                      <input
+                        id="otp-email"
+                        type="email"
+                        value={otpEmail}
+                        onChange={(e) => setOtpEmail(e.target.value)}
+                        placeholder="citizen@example.com"
+                        className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-border bg-muted/40 text-sm text-foreground focus:outline-none focus:border-[#f97316]"
+                        required
+                      />
+                    </div>
                   </div>
-
-                  {otpChannel === "email" ? (
-                    <div className="space-y-1.5">
-                      <label htmlFor="otp-email" className="text-xs font-semibold text-foreground block">
-                        Registered Email Address
-                      </label>
-                      <div className="relative flex items-center">
-                        <Mail size={15} className="absolute left-3 text-muted-foreground" />
-                        <input
-                          id="otp-email"
-                          type="email"
-                          value={otpIdentifier}
-                          onChange={(e) => setOtpIdentifier(e.target.value)}
-                          placeholder="citizen@example.com"
-                          className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-border bg-muted/40 text-sm text-foreground focus:outline-none focus:border-[#f97316]"
-                          required
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <label htmlFor="otp-phone" className="text-xs font-semibold text-foreground block">
-                        Registered Mobile Number
-                      </label>
-                      <div className="flex gap-2">
-                        <select
-                          aria-label="Country Code"
-                          value={otpCountryCode}
-                          onChange={(e) => setOtpCountryCode(e.target.value)}
-                          className="w-28 px-2.5 py-2.5 rounded-xl border border-border bg-muted/40 text-xs font-semibold text-foreground focus:outline-none focus:border-[#f97316]"
-                        >
-                          {COUNTRY_CODES.map((c) => (
-                            <option key={c.code} value={c.code}>
-                              {c.label}
-                            </option>
-                          ))}
-                        </select>
-                        <div className="relative flex items-center flex-1">
-                          <Phone size={15} className="absolute left-3 text-muted-foreground" />
-                          <input
-                            id="otp-phone"
-                            type="tel"
-                            value={otpIdentifier}
-                            onChange={(e) => setOtpIdentifier(e.target.value)}
-                            placeholder="9876543210"
-                            className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-border bg-muted/40 text-sm text-foreground focus:outline-none focus:border-[#f97316]"
-                            required
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  )}
 
                   <button
                     type="submit"
@@ -519,7 +431,7 @@ function LoginPageInner() {
                     className="w-full py-2.5 rounded-xl bg-[#f97316] hover:bg-[#ea580c] disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-all"
                   >
                     {submitting && <Loader2 size={16} className="animate-spin" />}
-                    <span>{submitting ? "Sending OTP..." : "Send 6-Digit Verification Code"}</span>
+                    <span>{submitting ? "Sending Email Code..." : "Send 6-Digit Email OTP"}</span>
                   </button>
                 </form>
               ) : (
@@ -528,7 +440,7 @@ function LoginPageInner() {
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
                         <ShieldCheck size={15} className="text-[#f97316]" />
-                        Verify One-Time Password
+                        Verify Email OTP
                       </span>
                       <button
                         type="button"

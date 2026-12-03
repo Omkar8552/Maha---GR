@@ -91,7 +91,7 @@ class OTPVerification(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
     destination = Column(String(255), nullable=False, index=True)
-    channel = Column(String(16), nullable=False)  # email, sms
+    channel = Column(String(16), nullable=False)  # email
     purpose = Column(String(32), default="login")  # login, reset, verify
     otp_hash = Column(String(128), nullable=False)
     salt = Column(String(64), nullable=False)

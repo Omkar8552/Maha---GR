@@ -73,10 +73,12 @@ export default function SignUpPage() {
       errs.email = "Please enter a valid email address.";
     }
     const digits = phoneNumber.replace(/\D/g, "");
-    if (digits.length < 7 || digits.length > 15) {
-      errs.phoneNumber = "Please enter a valid mobile number (7–15 digits).";
-    } else if (countryCode === "+91" && digits.length !== 10) {
-      errs.phoneNumber = "Indian mobile numbers must be 10 digits.";
+    if (digits.length > 0) {
+      if (digits.length < 7 || digits.length > 15) {
+        errs.phoneNumber = "Please enter a valid mobile number (7–15 digits).";
+      } else if (countryCode === "+91" && digits.length !== 10) {
+        errs.phoneNumber = "Indian mobile numbers must be 10 digits.";
+      }
     }
     if (strengthScore < 5) {
       errs.password = "Password must meet all security requirements below.";
@@ -98,8 +100,8 @@ export default function SignUpPage() {
       const res = await signupUser({
         full_name: fullName.trim(),
         email: email.trim(),
-        phone_number: phoneNumber.trim(),
-        country_code: countryCode,
+        phone_number: phoneNumber.trim() || undefined,
+        country_code: phoneNumber.trim() ? countryCode : undefined,
         password,
         confirm_password: confirmPassword,
       });
@@ -207,10 +209,10 @@ export default function SignUpPage() {
               )}
             </div>
 
-            {/* Mobile Number with Country Code */}
+            {/* Mobile Number (Optional) */}
             <div className="space-y-1">
               <label htmlFor="signup-phone" className="text-xs font-semibold text-foreground block">
-                Mobile Number <span className="text-rose-500">*</span>
+                Mobile Number <span className="text-muted-foreground font-normal">(Optional)</span>
               </label>
               <div className="flex gap-2">
                 <select
@@ -234,7 +236,6 @@ export default function SignUpPage() {
                     onChange={(e) => setPhoneNumber(e.target.value)}
                     placeholder="9876543210"
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-border bg-muted/40 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-[#f97316] focus:ring-1 focus:ring-[#f97316]"
-                    required
                   />
                 </div>
               </div>

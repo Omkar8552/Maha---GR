@@ -1,11 +1,11 @@
 """
-GR Sarthi – Secure OTP Generation, Hashing, Verification, Email SMTP & Twilio SMS Delivery.
+GR Sarthi – Secure Email OTP Generation, Hashing, Verification & SMTP Delivery.
 
 Security rules:
 - Cryptographically random 6-digit OTP via `secrets.randbelow`
 - Never stores plaintext OTP; stores salted HMAC-SHA256 digest
 - Configurable expiry, max verification attempts, and resend cooldown
-- Real SMTP email and Twilio SMS delivery via environment variables (no dummy OTPs)
+- Real SMTP email delivery via environment variables (no dummy OTPs)
 """
 
 from __future__ import annotations
@@ -77,42 +77,6 @@ async def send_email_message(to_email: str, subject: str, text_body: str, html_b
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to deliver email verification code. Please check SMTP configuration or try again later.",
-        )
-
-
-def _send_sms_twilio_sync(to_phone: str, body: str) -> None:
-    """Send transactional SMS OTP via Twilio REST API."""
-    if not settings.twilio_account_sid or not settings.twilio_auth_token or not settings.twilio_from_number:
-        raise RuntimeError(
-            "SMS OTP provider is not configured. Please set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER in .env."
-        )
-    from twilio.rest import Client
-    client = Client(settings.twilio_account_sid, settings.twilio_auth_token)
-    client.messages.create(
-        body=body,
-        from_=settings.twilio_from_number,
-        to=to_phone,
-    )
-
-
-async def send_sms_otp(to_phone: str, otp_code: str) -> None:
-    body = (
-        f"Your GR Sarthi (MahaGR) verification code is {otp_code}. "
-        f"It expires in {settings.otp_expiry_minutes} minutes. Do not share it with anyone."
-    )
-    try:
-        await asyncio.to_thread(_send_sms_twilio_sync, to_phone, body)
-    except RuntimeError as cfg_err:
-        logger.error(f"SMS config error: {cfg_err}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(cfg_err),
-        )
-    except Exception as exc:
-        logger.error(f"Twilio SMS delivery failed for {mask_destination(to_phone)}: {type(exc).__name__}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to deliver SMS OTP. Please verify your phone number and Twilio configuration.",
         )
 
 
@@ -198,18 +162,19 @@ async def issue_and_deliver_otp(
     When user is None, performs constant-like validation without leaking existence,
     while still verifying provider readiness so misconfigured servers surface clearly.
     """
+    if channel != "email":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Only email OTP verification is supported.",
+        )
+
     await check_resend_cooldown(session, destination, channel, purpose)
 
-    # Verify provider is configured before doing work
-    if channel == "email" and (not settings.smtp_host or not settings.smtp_user or not settings.smtp_password):
+    # Verify SMTP email provider is configured before doing work
+    if not settings.smtp_host or not settings.smtp_user or not settings.smtp_password:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Email OTP provider is not configured. Set SMTP_HOST, SMTP_USER, and SMTP_PASSWORD in .env.",
-        )
-    if channel == "sms" and (not settings.twilio_account_sid or not settings.twilio_auth_token or not settings.twilio_from_number):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="SMS OTP provider is not configured. Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER in .env.",
         )
 
     if not user or not user.is_active:
@@ -247,12 +212,8 @@ async def issue_and_deliver_otp(
     session.add(record)
     await session.flush()
 
-    if channel == "email":
-        await send_email_otp(destination, otp_code)
-    else:
-        await send_sms_otp(destination, otp_code)
-
-    logger.info(f"OTP dispatched via {channel} to {mask_destination(destination)}")
+    await send_email_otp(destination, otp_code)
+    logger.info(f"Email OTP dispatched to {mask_destination(destination)}")
 
 
 async def verify_otp_code(
@@ -329,8 +290,6 @@ async def verify_otp_code(
 
     if channel == "email":
         user.is_email_verified = True
-    elif channel == "sms":
-        user.is_phone_verified = True
 
-    logger.info(f"OTP verified successfully via {channel} for {mask_destination(destination)}")
+    logger.info(f"Email OTP verified successfully for {mask_destination(destination)}")
     return user
