@@ -28,13 +28,14 @@ class ComparisonAgent:
         doc_ids: List[str],
         session: AsyncSession,
         language: str = "mr",
+        user_id: Optional[int] = None,
     ) -> Dict:
         if len(doc_ids) < 2:
             return {"error": "At least two document IDs are required for comparison."}
 
         docs: List[Document] = []
         for d_id in doc_ids:
-            doc = await crud.get_document_by_id(session, d_id)
+            doc = await crud.get_document_by_id(session, d_id, user_id=user_id)
             if doc:
                 docs.append(doc)
 

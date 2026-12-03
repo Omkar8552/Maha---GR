@@ -170,7 +170,7 @@ function DocumentDetailContent() {
             <span>Page {currentPage}</span>
           </div>
 
-          <div className="flex-1 w-full bg-neutral-900 flex items-center justify-center">
+          <div className="flex-1 w-full bg-muted/40 flex items-center justify-center">
             <iframe
               src={pdfUrl}
               className="w-full h-full border-0"

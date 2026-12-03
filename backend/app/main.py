@@ -12,10 +12,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import chat, compare, documents, health, summarize, gr_portal
+from app.api import auth, chat, compare, documents, health, summarize, gr_portal
 from app.core.config import settings
 from app.core.dependencies import initialize_services, shutdown_services
 from app.core.exceptions import GRSarthiError, generic_exception_handler, grsarthi_exception_handler
+from app.database import crud
 from app.database.engine import async_session_factory, close_db, init_db
 from app.ingestion.pipeline import seed_sample_government_order
 
@@ -40,7 +41,14 @@ async def lifespan(app: FastAPI):
     # Warm up embeddings, FAISS, and Gemini
     await initialize_services()
 
-    # Automatically seed the sample government order (Mouje Golwadi)
+    # Non-destructive migration: attach any legacy unowned rows to default user
+    async with async_session_factory() as session:
+        try:
+            await crud.claim_legacy_records_for_default_user(session)
+        except Exception as e:
+            logger.warning(f"Could not migrate legacy records: {e}")
+
+    # Automatically seed the sample government order (Mouje Golwadi) for default user
     async with async_session_factory() as session:
         try:
             await seed_sample_government_order(session)
@@ -78,6 +86,7 @@ app.add_exception_handler(Exception, generic_exception_handler)
 
 # Include API Routers
 app.include_router(health.router)
+app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(documents.router)
 app.include_router(summarize.router)

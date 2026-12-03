@@ -29,12 +29,25 @@ _bm25_corpus_ids: list[str] = []
 # ── Embedding Model ──────────────────────────────────────────────────
 
 def get_embedding_model():
-    """Return the singleton SentenceTransformer embedding model."""
+    """Return the singleton SentenceTransformer embedding model (offline-resilient)."""
     global _embedding_model
     if _embedding_model is None:
         from sentence_transformers import SentenceTransformer
         logger.info(f"Loading embedding model: {settings.embedding_model}")
-        _embedding_model = SentenceTransformer(settings.embedding_model)
+        try:
+            _embedding_model = SentenceTransformer(settings.embedding_model, local_files_only=True)
+        except Exception:
+            _embedding_model = SentenceTransformer(settings.embedding_model)
+        # Keep embedding_dimension aligned with the active model
+        try:
+            dim = _embedding_model.get_sentence_embedding_dimension()
+            if dim and dim != settings.embedding_dimension:
+                logger.info(
+                    f"Updating active embedding_dimension from {settings.embedding_dimension} to {dim} for {settings.embedding_model}"
+                )
+                settings.embedding_dimension = dim
+        except Exception:
+            pass
         logger.info("Embedding model loaded successfully")
     return _embedding_model
 
@@ -118,6 +131,15 @@ async def sync_faiss_with_db():
     if not faiss_idx:
         return
 
+    # Ensure embedding model is loaded so settings.embedding_dimension matches the model
+    emb_model = get_embedding_model()
+    actual_dim = settings.embedding_dimension
+    if emb_model is not None:
+        try:
+            actual_dim = emb_model.get_sentence_embedding_dimension() or actual_dim
+        except Exception:
+            pass
+
     async with async_session_factory() as session:
         result = await session.execute(
             select(DocumentChunk)
@@ -126,6 +148,20 @@ async def sync_faiss_with_db():
         )
         active_chunks = list(result.scalars().all())
         active_uuids = {c.chunk_id for c in active_chunks}
+
+        # Check if FAISS index dimension mismatches the active embedding model
+        if faiss_idx.index is not None and faiss_idx.index.d != actual_dim:
+            import faiss as _faiss
+            logger.warning(
+                f"FAISS dimension mismatch (index={faiss_idx.index.d}, model={actual_dim}). "
+                f"Recreating FAISS index and re-embedding {len(active_chunks)} chunks..."
+            )
+            faiss_idx.dimension = actual_dim
+            faiss_idx.index = _faiss.IndexIDMap2(_faiss.IndexFlatIP(actual_dim))
+            faiss_idx.id_to_chunk_uuid = {}
+            faiss_idx.chunk_uuid_to_id = {}
+            faiss_idx._next_id = 1
+            faiss_idx.save()
 
         # 1. Remove orphaned vectors from FAISS
         orphaned_uuids = [

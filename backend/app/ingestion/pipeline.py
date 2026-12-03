@@ -39,6 +39,22 @@ class IngestionPipeline:
         self.metadata_extractor = MetadataExtractor()
         self.embedder = MultilingualEmbedder()
 
+    @staticmethod
+    def _resolve_pdf_path(filepath: str, filename: str) -> Optional[Path]:
+        """Resolve PDF path portably even if workspace directory was moved/renamed."""
+        candidates = [
+            Path(settings.pdf_upload_dir) / Path(filepath).name,
+            Path(settings.pdf_upload_dir) / filename,
+            Path(filepath),
+        ]
+        for cand in candidates:
+            try:
+                if cand.exists():
+                    return cand
+            except OSError:
+                continue
+        return None
+
     async def ingest_pdf(
         self,
         filepath: str,
@@ -46,13 +62,14 @@ class IngestionPipeline:
         session: AsyncSession,
         existing_doc_id: Optional[str] = None,
         force_reprocess: bool = False,
+        user_id: Optional[int] = None,
     ) -> Document:
         """
         Execute full ingestion workflow for a given PDF file.
-        Tracks granular processing stages, avoids duplicates, and records versions.
+        Tracks granular processing stages, avoids per-user duplicates, and records versions.
         """
-        path = Path(filepath)
-        if not path.exists():
+        path = self._resolve_pdf_path(filepath, original_filename)
+        if not path:
             raise FileNotFoundError(f"File not found: {filepath}")
 
         with open(path, "rb") as f:
@@ -60,22 +77,22 @@ class IngestionPipeline:
         file_hash = compute_file_hash(file_bytes)
         file_size = len(file_bytes)
 
-        # 1. Duplicate / Update Check
+        # 1. Duplicate / Update Check (scoped to user_id when provided)
         if not existing_doc_id and not force_reprocess:
-            duplicate = await crud.get_document_by_hash(session, file_hash)
+            duplicate = await crud.get_document_by_hash(session, file_hash, user_id=user_id)
             if duplicate and duplicate.status == "indexed":
                 logger.info(f"Duplicate upload detected: returning existing permanent {duplicate.doc_id}")
                 return duplicate
 
             # Same filename with modified content -> version update under same permanent doc_id
-            same_name_doc = await crud.get_document_by_filename(session, original_filename)
+            same_name_doc = await crud.get_document_by_filename(session, original_filename, user_id=user_id)
             if same_name_doc and same_name_doc.file_hash != file_hash:
                 existing_doc_id = same_name_doc.doc_id
 
         # 2. Get or create Document record
         is_version_update = False
         if existing_doc_id:
-            doc = await crud.get_document_by_id(session, existing_doc_id)
+            doc = await crud.get_document_by_id(session, existing_doc_id, user_id=user_id)
             if not doc:
                 raise ValueError(f"Document {existing_doc_id} not found for re-indexing")
 
@@ -93,6 +110,8 @@ class IngestionPipeline:
             doc.filepath = str(path)
             doc.file_hash = file_hash
             doc.file_size_bytes = file_size
+            if user_id is not None and doc.user_id is None:
+                doc.user_id = user_id
             doc.status = "processing"
             doc.processing_stage = "processing"
             doc.indexing_status = "in_progress"
@@ -101,6 +120,7 @@ class IngestionPipeline:
         else:
             doc = await crud.create_document(
                 session,
+                user_id=user_id,
                 filename=original_filename,
                 filepath=str(path),
                 file_hash=file_hash,
@@ -187,8 +207,17 @@ class IngestionPipeline:
                 })
             await crud.create_chunks_batch(session, db_chunk_dicts)
 
-            # Step 7: Record Document Version
-            if is_version_update or not doc.versions:
+            # Step 7: Record Document Version (explicit async query avoids lazy-load greenlet errors)
+            from sqlalchemy import select as _sa_select
+            from app.database.models import DocumentVersion as _DocVersion
+            existing_ver = (
+                await session.execute(
+                    _sa_select(_DocVersion.id)
+                    .where(_DocVersion.document_id == doc.id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if is_version_update or existing_ver is None:
                 await crud.create_document_version(
                     session=session,
                     document_id=doc.id,
@@ -403,8 +432,11 @@ async def seed_sample_government_order(session: AsyncSession) -> Document:
         name_hi="शहरी विकास विभाग",
     )
 
+    default_user = await crud.get_or_create_default_user(session)
+
     doc = await crud.create_document(
         session,
+        user_id=default_user.id,
         doc_id="DOC-10001",
         gr_number="TPS-3026/69/CR-300/2026/UD-30",
         title="Partial lapse of reservation for Technical College, Mouje Golwadi",

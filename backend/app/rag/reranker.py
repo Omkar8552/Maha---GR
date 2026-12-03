@@ -84,22 +84,22 @@ class Reranker:
 
             # Boost 4: Date & Timeline intent
             if "date_timeline" in intents:
-                if re.search(r"(?:दिनांक|वदिांक|date|नोव्हेंबर|ऑक्टोबर|ऑगस्ट|\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})", content_lower):
+                if re.search(r"(?:दिनांक|वदिांक|रदनांक|date|कालावधी|मुदत|नोव्हेंबर|डिसेंबर|ऑक्टोबर|ऑगस्ट|\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})", content_lower):
                     score += 0.25
 
             # Boost 5: Issuing Authority / Department intent
             if "issuing_authority" in intents:
-                if re.search(r"(?:विभाग|शासन|मंत्रालय|department|authority|secretary|अवर सचिव|अिि सवर्चि|signed)", content_lower):
+                if re.search(r"(?:विभाग|शासन|मंत्रालय|department|authority|secretary|अवर सचिव|उप मुख्य|स्वाक्षरी|प्रत|जबाबदारी|signed)", content_lower):
                     score += 0.25
 
-            # Boost 6: Amount / Financial Sanction intent
+            # Boost 6: Amount / Financial Sanction / Honorarium intent
             if "amount_budget" in intents:
-                if re.search(r"(?:rs\.?|रु\.|रुपये|subsidy|grant|लक्ष|लाख|निधी|विधी|अनुदान|अिुदाि|\d[\d,]+)", content_lower):
+                if re.search(r"(?:rs\.?|रु\.|रुपये|subsidy|grant|लक्ष|लाख|निधी|विधी|अनुदान|अिुदाि|मानधन|तरतूद|लेखाशीर्ष|\d[\d,]+)", content_lower):
                     score += 0.30
 
-            # Boost 7: Conditions / Eligibility intent (generic, not tied to one PDF)
-            if "restrictions_conditions" in intents or "beneficiary_applicability" in intents:
-                if re.search(r"(?:अट|अटी|condition|conditions|eligibility|applicant|दक्षता|नियम|वियम|1\.|2\.|2\.1|2\.2)", content_lower):
+            # Boost 7: Conditions / Eligibility / Required Docs / Procedure intent
+            if "restrictions_conditions" in intents or "beneficiary_applicability" in intents or "required_documents" in intents or "procedure_implementation" in intents:
+                if re.search(r"(?:अट|अटी|condition|conditions|eligibility|applicant|दक्षता|नियम|वियम|पात्र|लाभार्थी|अनुज्ञेय|प्रणाली|कागदपत्र|प्रमाणित|1\.|2\.|2\.1|2\.2)", content_lower):
                     score += 0.25
 
             # Boost 8: Explicit Statutory Section or Gut No. only when query specifies them

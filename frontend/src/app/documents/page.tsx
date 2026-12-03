@@ -8,6 +8,7 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  DownloadCloud,
   Eye,
   FileText,
   Filter,
@@ -224,7 +225,7 @@ export default function DocumentLibraryPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
           <button
             type="button"
             onClick={() => loadDocs()}
@@ -234,6 +235,14 @@ export default function DocumentLibraryPage() {
             <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
             <span>Refresh</span>
           </button>
+
+          <Link
+            href="/admin/gr-import"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-orange-500/30 bg-orange-500/10 hover:bg-orange-500/20 text-[#ea580c] dark:text-orange-400 font-semibold text-xs transition-colors"
+          >
+            <DownloadCloud size={14} />
+            <span>Import Live GR</span>
+          </Link>
 
           <button
             type="button"

@@ -71,21 +71,20 @@ class HybridRetriever:
         priority_document_id: Optional[str] = None,
         document_ids: Optional[List[str]] = None,
         search_scope: str = "all",
+        user_id: Optional[int] = None,
     ) -> List[RetrievedChunk]:
         """
         Execute hybrid retrieval, score fusion, and neighbor expansion.
-        - search_scope == 'selected' and document_ids: restrict strictly to those documents.
-        - search_scope == 'all': search across ALL indexed documents in the library,
-          boosting priority_document_id / document_ids if provided.
+        Strictly scoped to `user_id` when provided so users can never retrieve another user's documents.
         """
-        # Count total searchable indexed documents for diagnostics
-        indexed_count_res = await session.execute(
-            select(func.count(Document.id)).where(Document.status == "indexed")
-        )
+        count_stmt = select(func.count(Document.id)).where(Document.status == "indexed")
+        if user_id is not None:
+            count_stmt = count_stmt.where(Document.user_id == user_id)
+        indexed_count_res = await session.execute(count_stmt)
         total_indexed_docs = indexed_count_res.scalar() or 0
 
         if total_indexed_docs == 0:
-            logger.warning("RAG Diagnostic | 0 indexed documents exist in database.")
+            logger.warning("RAG Diagnostic | 0 indexed documents exist for user_id=%s.", user_id)
             return []
 
         target_doc_ids = list(dict.fromkeys([d for d in (document_ids or []) if d]))
@@ -119,12 +118,14 @@ class HybridRetriever:
             fused_scores.keys(), key=lambda uid: fused_scores[uid], reverse=True
         )[: max(top_k * 3, 30)]
 
-        # 4. Fetch chunk records from DB (strictly filtering to status == 'indexed')
+        # 4. Fetch chunk records from DB (strictly filtering to status == 'indexed' AND user_id)
         chunk_records = await crud.get_chunks_by_ids(session, sorted_chunk_uuids)
         chunk_map = {
             c.chunk_id: c
             for c in chunk_records
-            if c.document and c.document.status == "indexed"
+            if c.document
+            and c.document.status == "indexed"
+            and (user_id is None or c.document.user_id == user_id)
         }
 
         retrieved_list: List[RetrievedChunk] = []
@@ -183,21 +184,26 @@ class HybridRetriever:
         )
         if scoped_target_ids and len(retrieved_list) < 4:
             scoped_chunks = await self._direct_scoped_search(
-                processed_query, session, scoped_target_ids, existing_uuids={c.chunk_id for c in retrieved_list}
+                processed_query,
+                session,
+                scoped_target_ids,
+                existing_uuids={c.chunk_id for c in retrieved_list},
+                user_id=user_id,
             )
             retrieved_list.extend(scoped_chunks)
 
-        # Global safety fallback: if FAISS + BM25 both missed a valid cross-lingual query across a small DB,
-        # perform lightweight direct semantic scan across active indexed chunks
+        # Global safety fallback: scan user's own indexed chunks directly if global FAISS top-K missed them
         if not retrieved_list:
-            retrieved_list = await self._direct_global_fallback(processed_query, session, limit=top_k)
+            retrieved_list = await self._direct_global_fallback(
+                processed_query, session, limit=top_k, user_id=user_id
+            )
 
         retrieved_list.sort(key=lambda c: c.score, reverse=True)
         retrieved_list = retrieved_list[:top_k]
 
         # 6. Neighbor Chunk Expansion
         if expand_neighbors and retrieved_list:
-            retrieved_list = await self._expand_neighbors(retrieved_list, session)
+            retrieved_list = await self._expand_neighbors(retrieved_list, session, user_id=user_id)
 
         logger.info(
             "RAG Retrieval Diagnostic | docs_searched=%d | scope=%s | target_docs=%s | retrieved=%d | top=%s",
@@ -267,6 +273,7 @@ class HybridRetriever:
         session: AsyncSession,
         doc_identifiers: List[str],
         existing_uuids: Set[str],
+        user_id: Optional[int] = None,
     ) -> List[RetrievedChunk]:
         """Score chunks belonging directly to targeted document(s) when explicitly attached/selected."""
         id_filters = [
@@ -277,14 +284,15 @@ class HybridRetriever:
         if numeric_ids:
             id_filters.append(Document.id.in_(numeric_ids))
 
+        where_clauses = [Document.status == "indexed", or_(*id_filters)]
+        if user_id is not None:
+            where_clauses.append(Document.user_id == user_id)
+
         stmt = (
             select(DocumentChunk)
             .join(Document, DocumentChunk.document_id == Document.id)
             .options(selectinload(DocumentChunk.document).selectinload(Document.department))
-            .where(
-                Document.status == "indexed",
-                or_(*id_filters),
-            )
+            .where(*where_clauses)
             .order_by(DocumentChunk.chunk_index)
         )
         res = await session.execute(stmt)
@@ -327,9 +335,54 @@ class HybridRetriever:
         return scored[:6]
 
     async def _direct_global_fallback(
-        self, processed_query: ProcessedQuery, session: AsyncSession, limit: int = 8
+        self,
+        processed_query: ProcessedQuery,
+        session: AsyncSession,
+        limit: int = 8,
+        user_id: Optional[int] = None,
     ) -> List[RetrievedChunk]:
-        """Fallback scan over FAISS top results with lower floor if strict passes yielded zero."""
+        """Fallback scan across the user's own indexed chunks if global FAISS top-K missed them."""
+        if user_id is not None:
+            stmt = (
+                select(DocumentChunk)
+                .join(Document, DocumentChunk.document_id == Document.id)
+                .options(selectinload(DocumentChunk.document).selectinload(Document.department))
+                .where(Document.status == "indexed", Document.user_id == user_id)
+                .limit(200)
+            )
+            res = await session.execute(stmt)
+            user_chunks = list(res.scalars().all())
+            if not user_chunks:
+                return []
+            q_vec = self.embedder.embed_query(processed_query.normalized_query)
+            c_vecs = self.embedder.embed_texts([c.content for c in user_chunks])
+            sims = np.dot(c_vecs, q_vec)
+            scored = []
+            for c, sim in zip(user_chunks, sims):
+                if float(sim) >= 0.14:
+                    doc = c.document
+                    scored.append(
+                        RetrievedChunk(
+                            chunk_id=c.chunk_id,
+                            document_id=c.document_id,
+                            filename=doc.filename,
+                            gr_number=doc.gr_number,
+                            title=doc.title_mr or doc.title,
+                            department_name=doc.department.name if doc.department else None,
+                            page_number=c.page_number,
+                            chunk_index=c.chunk_index,
+                            content=c.content,
+                            section_heading=c.section_heading,
+                            score=float(sim),
+                            retrieval_method="semantic",
+                            doc_id=doc.doc_id,
+                            publication_date=doc.publication_date.isoformat() if doc.publication_date else None,
+                            semantic_score=float(sim),
+                        )
+                    )
+            scored.sort(key=lambda x: x.score, reverse=True)
+            return scored[:limit]
+
         faiss_idx = get_faiss_index()
         if not faiss_idx or faiss_idx.total_vectors == 0:
             return []
@@ -395,7 +448,7 @@ class HybridRetriever:
         return rrf_scores
 
     async def _expand_neighbors(
-        self, top_chunks: List[RetrievedChunk], session: AsyncSession
+        self, top_chunks: List[RetrievedChunk], session: AsyncSession, user_id: Optional[int] = None
     ) -> List[RetrievedChunk]:
         """Add adjacent ±1 chunks for top retrieved passages to preserve context."""
         existing_indices: Dict[int, Set[int]] = {}
@@ -419,7 +472,9 @@ class HybridRetriever:
                 )
                 res = await session.execute(stmt)
                 neighbor = res.scalar_one_or_none()
-                if neighbor and neighbor.document and neighbor.document.status == "indexed":
+                if neighbor and neighbor.document and neighbor.document.status == "indexed" and (
+                    user_id is None or neighbor.document.user_id == user_id
+                ):
                     doc = neighbor.document
                     expanded.append(
                         RetrievedChunk(

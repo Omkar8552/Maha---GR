@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { MaharashtraEmblem } from "@/components/ui/MaharashtraEmblem";
 import { useLanguage } from "@/context/LanguageContext";
+import { useTheme } from "@/context/ThemeContext";
+import { useAuth } from "@/context/AuthContext";
 
 interface HeaderProps {
   sidebarCollapsed?: boolean;
@@ -38,42 +40,13 @@ export function Header({
   onOpenMobileSidebar,
 }: HeaderProps) {
   const { language, setLanguage, t } = useLanguage();
-  const [isDark, setIsDark] = useState(false);
+  const { isDark, toggleTheme } = useTheme();
+  const { user, logout } = useAuth();
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-  const [userName, setUserName] = useState("Demo User");
-  const [userEmail, setUserEmail] = useState("citizen@grsarthi.gov.in");
   const profileMenuRef = useRef<HTMLDivElement>(null);
-  const router = useRouter();
 
-  const loadUserAndTheme = () => {
-    if (typeof window === "undefined") return;
-    const savedTheme = localStorage.getItem("gr_sarthi_theme");
-    const darkActive = savedTheme === "dark" || document.documentElement.classList.contains("dark");
-    setIsDark(darkActive);
-
-    const savedName = localStorage.getItem("gr_user_name");
-    const savedEmail = localStorage.getItem("gr_user_email");
-    if (savedName) setUserName(savedName);
-    if (savedEmail) setUserEmail(savedEmail);
-  };
-
-  useEffect(() => {
-    loadUserAndTheme();
-    window.addEventListener("gr-profile-updated", loadUserAndTheme);
-    return () => window.removeEventListener("gr-profile-updated", loadUserAndTheme);
-  }, []);
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add("dark");
-      localStorage.setItem("gr_sarthi_theme", "dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-      localStorage.setItem("gr_sarthi_theme", "light");
-    }
-  };
+  const userName = user?.full_name || user?.username || "Citizen User";
+  const userEmail = user?.email || user?.phone_number || "";
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -85,12 +58,9 @@ export function Header({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setIsProfileOpen(false);
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("gr_sarthi_auth");
-    }
-    router.push("/login");
+    await logout();
   };
 
   const initials = getInitials(userName);

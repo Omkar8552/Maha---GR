@@ -20,7 +20,12 @@ import fitz  # PyMuPDF
 from PIL import Image
 
 from app.core.config import settings
-from app.core.text_utils import is_garbled_devanagari, normalize_sakal_display_text
+from app.core.text_utils import (
+    is_garbled_devanagari,
+    join_broken_pdf_lines,
+    normalize_sakal_display_text,
+    strip_digital_signature_noise,
+)
 
 logger = logging.getLogger("gr_sarthi.pdf")
 
@@ -109,9 +114,17 @@ class PDFProcessor:
         text = page.get_text("text").strip()
         headings = self._detect_headings(page)
 
+        # Check embedded fonts for legacy Sakal Marathi encodings
+        has_sakal_font = False
+        try:
+            page_fonts = page.get_fonts(full=True)
+            has_sakal_font = any("sakal" in (f[3] or "").lower() for f in page_fonts)
+        except Exception:
+            pass
+
         # Step 2: Check if page is scanned (insufficient text) or has garbled legacy Devanagari font CMap
         is_scanned = len(text) < SCANNED_PAGE_THRESHOLD
-        has_garbled_font = is_garbled_devanagari(text)
+        has_garbled_font = is_garbled_devanagari(text) or (has_sakal_font and len(text) >= SCANNED_PAGE_THRESHOLD and is_garbled_devanagari(text))
 
         if is_scanned or has_garbled_font:
             # Try OCR (if Gemini Vision or Tesseract is configured)
@@ -119,10 +132,18 @@ class PDFProcessor:
             if ocr_text and (len(ocr_text.strip()) > len(text) or has_garbled_font):
                 text = ocr_text.strip()
                 has_garbled_font = False
+                is_scanned = False
             elif has_garbled_font:
-                # Apply safe Sakal Marathi phrase repairs and mark scanned/OCR recommended
-                text = normalize_sakal_display_text(text)
+                # Join wrapped lines first so multi-word Sakal repairs match across line breaks
+                cleaned = strip_digital_signature_noise(text)
+                joined = join_broken_pdf_lines(cleaned)
+                text = normalize_sakal_display_text(joined)
                 is_scanned = True
+        else:
+            cleaned = strip_digital_signature_noise(text)
+            text = join_broken_pdf_lines(cleaned)
+            if is_garbled_devanagari(text):
+                text = normalize_sakal_display_text(text)
 
         # Step 3: Check if page is blank
         is_blank = len(text.strip()) < 10

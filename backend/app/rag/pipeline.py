@@ -44,6 +44,7 @@ class RAGPipeline:
         priority_document_id: Optional[str] = None,
         document_ids: Optional[List[str]] = None,
         search_scope: str = "all",
+        user_id: Optional[int] = None,
     ) -> GeneratedAnswer:
         """Execute full RAG pipeline and return a complete answer with citations."""
         start_time = time.time()
@@ -51,9 +52,9 @@ class RAGPipeline:
         processed: ProcessedQuery = self.query_processor.process(
             query, chat_history=chat_history
         )
-        lang = preferred_language or processed.detected_language
-        if lang not in ["mr", "hi", "en"]:
-            lang = "mr"
+        lang = preferred_language if preferred_language in ("mr", "hi", "en") else processed.detected_language
+        if lang not in ("mr", "hi", "en"):
+            lang = "en"
 
         logger.info(
             "RAG Start | query='%s' | detected_lang=%s | preferred_lang=%s | selected_docs=%s | priority_doc=%s | scope=%s",
@@ -68,7 +69,7 @@ class RAGPipeline:
         # Check if user explicitly selected a document whose processing failed or requires OCR
         if search_scope == "selected" and document_ids:
             for d_id in document_ids:
-                target_doc = await crud.get_document_by_id(session, d_id)
+                target_doc = await crud.get_document_by_id(session, d_id, user_id=user_id)
                 if target_doc and target_doc.status == "failed":
                     err_detail = target_doc.error_message or "Text/OCR extraction failed."
                     return GeneratedAnswer(
@@ -90,6 +91,7 @@ class RAGPipeline:
             priority_document_id=priority_document_id,
             document_ids=document_ids,
             search_scope=search_scope,
+            user_id=user_id,
         )
 
         top_chunks: List[RetrievedChunk] = self.reranker.rerank(
@@ -106,7 +108,7 @@ class RAGPipeline:
                 is_unavailable=True,
             )
 
-        # Conversational summary trigger
+        # Conversational summary trigger (uses the exact same SummaryAgent logic as Summary Generator)
         if processed.is_summary_query and top_chunks:
             target_doc_id = (
                 (document_ids[0] if document_ids else None)
@@ -114,11 +116,18 @@ class RAGPipeline:
                 or top_chunks[0].doc_id
             )
             if target_doc_id:
+                q_low = processed.normalized_query.lower()
+                sum_type = (
+                    "short"
+                    if any(k in q_low for k in ("short", "brief", "थोडक्यात", "संक्षिप्त"))
+                    else ("section_wise" if any(k in q_low for k in ("section", "page-by-page", "विभागवार", "पृष्ठनिहाय")) else "detailed")
+                )
                 sum_res = await self.summary_agent.summarize_document(
                     doc_id=target_doc_id,
                     session=session,
                     language=lang,
-                    summary_type="detailed",
+                    summary_type=sum_type,
+                    user_id=user_id,
                 )
                 summary_text = sum_res.get("summary_markdown", "")
                 if summary_text:
@@ -127,11 +136,7 @@ class RAGPipeline:
                         answer_text=summary_text,
                         language=lang,
                         citations=citations,
-                        related_questions=[
-                            "शासन आदेशाचा दिनांक काय आहे?" if lang == "mr" else "What is the date of this order?",
-                            "कोणत्या अटी लागू करण्यात आल्या आहेत?" if lang == "mr" else "What conditions are imposed?",
-                            "या आदेशात कोणता विभाग संबंधित आहे?" if lang == "mr" else "Which department issued this order?",
-                        ],
+                        related_questions=[],
                         is_unavailable=False,
                     )
 
@@ -173,6 +178,7 @@ class RAGPipeline:
         priority_document_id: Optional[str] = None,
         document_ids: Optional[List[str]] = None,
         search_scope: str = "all",
+        user_id: Optional[int] = None,
     ) -> AsyncGenerator[Dict, None]:
         """Stream SSE event dictionary payloads with full diagnostic telemetry."""
         start_time = time.time()
@@ -180,9 +186,9 @@ class RAGPipeline:
         processed: ProcessedQuery = self.query_processor.process(
             query, chat_history=chat_history
         )
-        lang = preferred_language or processed.detected_language
-        if lang not in ["mr", "hi", "en"]:
-            lang = "mr"
+        lang = preferred_language if preferred_language in ("mr", "hi", "en") else processed.detected_language
+        if lang not in ("mr", "hi", "en"):
+            lang = "en"
 
         logger.info(
             "RAG Stream Start | query='%s' | detected_lang=%s | preferred_lang=%s | selected_docs=%s | priority_doc=%s | scope=%s",
@@ -197,7 +203,7 @@ class RAGPipeline:
         # Check explicit failed document selection
         if search_scope == "selected" and document_ids:
             for d_id in document_ids:
-                target_doc = await crud.get_document_by_id(session, d_id)
+                target_doc = await crud.get_document_by_id(session, d_id, user_id=user_id)
                 if target_doc and target_doc.status == "failed":
                     err_msg = (
                         f"Document `{target_doc.filename}` ({target_doc.doc_id}) failed processing: "
@@ -216,6 +222,7 @@ class RAGPipeline:
             priority_document_id=priority_document_id,
             document_ids=document_ids,
             search_scope=search_scope,
+            user_id=user_id,
         )
         top_chunks = self.reranker.rerank(candidates, processed, top_k=top_k)
 
@@ -236,7 +243,7 @@ class RAGPipeline:
             }
             return
 
-        # Conversational summary trigger
+        # Conversational summary trigger (uses the exact same SummaryAgent logic as Summary Generator)
         if processed.is_summary_query and top_chunks:
             target_doc_id = (
                 (document_ids[0] if document_ids else None)
@@ -244,11 +251,18 @@ class RAGPipeline:
                 or top_chunks[0].doc_id
             )
             if target_doc_id:
+                q_low = processed.normalized_query.lower()
+                sum_type = (
+                    "short"
+                    if any(k in q_low for k in ("short", "brief", "थोडक्यात", "संक्षिप्त"))
+                    else ("section_wise" if any(k in q_low for k in ("section", "page-by-page", "विभागवार", "पृष्ठनिहाय")) else "detailed")
+                )
                 sum_res = await self.summary_agent.summarize_document(
                     doc_id=target_doc_id,
                     session=session,
                     language=lang,
-                    summary_type="detailed",
+                    summary_type=sum_type,
+                    user_id=user_id,
                 )
                 summary_text = sum_res.get("summary_markdown", "")
                 if summary_text:
@@ -274,11 +288,7 @@ class RAGPipeline:
                     yield {
                         "type": "done",
                         "full_answer": summary_text,
-                        "related_questions": [
-                            "शासन आदेशाचा दिनांक काय आहे?" if lang == "mr" else "What is the date of this order?",
-                            "कोणत्या अटी लागू करण्यात आल्या आहेत?" if lang == "mr" else "What conditions are imposed?",
-                            "या आदेशात कोणता विभाग संबंधित आहे?" if lang == "mr" else "Which department issued this order?",
-                        ],
+                        "related_questions": [],
                         "elapsed_seconds": round(time.time() - start_time, 2),
                     }
                     return

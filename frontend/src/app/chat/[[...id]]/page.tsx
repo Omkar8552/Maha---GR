@@ -19,10 +19,14 @@ import {
   FileText,
   FolderOpen,
   GraduationCap,
+  Info,
   Languages,
   Mic,
   MicOff,
   Paperclip,
+  Pause,
+  Play,
+  RotateCcw,
   RotateCw,
   Send,
   Square,
@@ -34,12 +38,16 @@ import {
   AssociatedDocument,
   Citation,
   DocumentItem,
+  apiFetch,
   fetchConversation,
   fetchDocuments,
   uploadDocument,
 } from "@/lib/api";
 import { useLanguage } from "@/context/LanguageContext";
+import { SupportedLanguage } from "@/lib/constants";
 import { useVoice } from "@/hooks/useVoice";
+
+const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5];
 
 interface MessageItem {
   id: string;
@@ -47,6 +55,7 @@ interface MessageItem {
   content: string;
   citations?: Citation[];
   related_questions?: string[];
+  language?: string;
   attachedDocName?: string;
   isStreaming?: boolean;
 }
@@ -107,10 +116,24 @@ function ChatContent() {
     startRecording,
     stopRecording,
     speak,
+    pauseSpeech,
+    resumeSpeech,
     stopSpeech,
+    replaySpeech,
+    playbackRate,
+    setPlaybackRate,
+    progress: speechProgress,
     isPlaying,
+    isPaused,
+    voiceStatus,
     errorMessage: voiceError,
   } = useVoice(language);
+
+  useEffect(() => {
+    if (!isPlaying && !isPaused) {
+      setActiveSpeakingMsgId(null);
+    }
+  }, [isPlaying, isPaused]);
 
   // Load centralized indexed Document Library
   const loadLibrary = () => {
@@ -148,6 +171,7 @@ function ChatContent() {
                 content: m.content,
                 citations: m.sources,
                 related_questions: m.related_questions,
+                language: m.language,
               }))
             );
           }
@@ -312,7 +336,7 @@ function ChatContent() {
       const effectiveDocIds = selectedDocIds.length > 0 ? selectedDocIds : undefined;
       const effectiveScope = effectiveDocIds ? searchScope : "all";
 
-      const response = await fetch("/api/chat/stream", {
+      const response = await apiFetch("/api/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
@@ -327,6 +351,10 @@ function ChatContent() {
         }),
       });
 
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || `Chat request failed (${response.status})`);
+      }
       if (!response.body) throw new Error("No response body");
 
       const reader = response.body.getReader();
@@ -336,6 +364,7 @@ function ChatContent() {
       let streamingText = "";
       let capturedCitations: Citation[] = [];
       let capturedRelated: string[] = [];
+      let capturedLang: string = language;
 
       while (true) {
         const { value, done } = await reader.read();
@@ -364,6 +393,9 @@ function ChatContent() {
               if (data.citations) {
                 capturedCitations = data.citations;
               }
+              if (data.detected_language) {
+                capturedLang = data.detected_language;
+              }
             } else if (data.type === "token") {
               streamingText += data.token;
               setMessages((prev) =>
@@ -388,6 +420,7 @@ function ChatContent() {
                         content: data.full_answer || streamingText,
                         citations: capturedCitations,
                         related_questions: capturedRelated,
+                        language: capturedLang,
                         isStreaming: false,
                       }
                     : m
@@ -607,52 +640,110 @@ function ChatContent() {
                 )}
 
                 {msg.role === "assistant" && !msg.isStreaming && msg.content && (
-                  <div className="flex items-center gap-2 pt-1 text-slate-500 dark:text-slate-400 text-xs">
-                    <button
-                      onClick={() => handleCopy(msg.id, msg.content)}
-                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1"
-                    >
-                      {copiedId === msg.id ? (
-                        <Check size={13} className="text-emerald-500" />
-                      ) : (
-                        <Copy size={13} />
-                      )}
-                      <span>{copiedId === msg.id ? t.copied : t.copy}</span>
-                    </button>
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+                      <button
+                        onClick={() => handleCopy(msg.id, msg.content)}
+                        className="p-1 rounded-md hover:bg-muted transition-colors flex items-center gap-1"
+                      >
+                        {copiedId === msg.id ? (
+                          <Check size={13} className="text-emerald-500" />
+                        ) : (
+                          <Copy size={13} />
+                        )}
+                        <span>{copiedId === msg.id ? t.copied : t.copy}</span>
+                      </button>
 
-                    <button
-                      onClick={() => {
-                        if (isPlaying && activeSpeakingMsgId === msg.id) {
-                          stopSpeech();
-                          setActiveSpeakingMsgId(null);
-                        } else {
-                          setActiveSpeakingMsgId(msg.id);
-                          speak(msg.content, language);
-                        }
-                      }}
-                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1"
-                    >
-                      {isPlaying && activeSpeakingMsgId === msg.id ? (
-                        <>
-                          <Square size={13} className="text-red-500" />
-                          <span className="text-red-500 font-medium">{t.stop_audio}</span>
-                        </>
+                      {(isPlaying || isPaused) && activeSpeakingMsgId === msg.id ? (
+                        <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-orange-500/30 bg-orange-500/10 text-xs">
+                          {isPaused ? (
+                            <button
+                              type="button"
+                              onClick={resumeSpeech}
+                              className="p-0.5 text-emerald-600 dark:text-emerald-400 hover:opacity-80"
+                              title="Resume"
+                            >
+                              <Play size={13} />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={pauseSpeech}
+                              className="p-0.5 text-amber-600 dark:text-amber-400 hover:opacity-80"
+                              title="Pause"
+                            >
+                              <Pause size={13} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              stopSpeech();
+                              setActiveSpeakingMsgId(null);
+                            }}
+                            className="p-0.5 text-rose-500 hover:opacity-80"
+                            title={t.stop_audio}
+                          >
+                            <Square size={12} className="fill-current" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={replaySpeech}
+                            className="p-0.5 text-foreground hover:text-[#f97316]"
+                            title="Replay"
+                          >
+                            <RotateCcw size={12} />
+                          </button>
+                          <select
+                            value={playbackRate}
+                            onChange={(e) => setPlaybackRate(parseFloat(e.target.value))}
+                            className="bg-transparent text-[11px] font-mono font-semibold text-foreground focus:outline-none cursor-pointer"
+                            title="Playback speed"
+                          >
+                            {SPEED_OPTIONS.map((r) => (
+                              <option key={r} value={r}>
+                                {r}x
+                              </option>
+                            ))}
+                          </select>
+                          {speechProgress.total > 0 && (
+                            <span className="text-[10px] font-mono text-muted-foreground">
+                              {speechProgress.current}/{speechProgress.total}
+                            </span>
+                          )}
+                        </div>
                       ) : (
-                        <>
+                        <button
+                          onClick={() => {
+                            const msgLang = (msg.language === "mr" || msg.language === "hi" || msg.language === "en"
+                              ? msg.language
+                              : language) as SupportedLanguage;
+                            setActiveSpeakingMsgId(msg.id);
+                            speak(msg.content, msgLang);
+                          }}
+                          className="p-1 rounded-md hover:bg-muted transition-colors flex items-center gap-1"
+                        >
                           <Volume2 size={13} />
                           <span>{t.listen}</span>
-                        </>
+                        </button>
                       )}
-                    </button>
 
-                    <button
-                      onClick={() => handleRegenerate(msg.id)}
-                      disabled={isGenerating}
-                      className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-1 disabled:opacity-40"
-                    >
-                      <RotateCw size={13} />
-                      <span>{t.regenerate}</span>
-                    </button>
+                      <button
+                        onClick={() => handleRegenerate(msg.id)}
+                        disabled={isGenerating}
+                        className="p-1 rounded-md hover:bg-muted transition-colors flex items-center gap-1 disabled:opacity-40"
+                      >
+                        <RotateCw size={13} />
+                        <span>{t.regenerate}</span>
+                      </button>
+                    </div>
+
+                    {(isPlaying || isPaused) && activeSpeakingMsgId === msg.id && voiceStatus.notice && (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                        <Info size={12} className="shrink-0" />
+                        <span>{voiceStatus.notice}</span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -684,7 +775,7 @@ function ChatContent() {
       </div>
 
       {/* ── Fixed Bottom Floating Input Bar with Document Controls ──────────────── */}
-      <div className="py-3 bg-[#fbfcfd] dark:bg-[#070b14] transition-colors">
+      <div className="py-3 bg-background transition-colors">
         {/* Selected Library Document Chips & Attached PDF Chip */}
         {(selectedDocIds.length > 0 || attachedFile) && (
           <div className="flex flex-wrap items-center gap-1.5 mb-2 px-1">
@@ -731,7 +822,7 @@ function ChatContent() {
           </div>
         )}
 
-        <div className="relative bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm focus-within:border-[#f97316] transition-all p-1.5">
+        <div className="relative bg-card border border-border rounded-2xl shadow-sm focus-within:border-[#f97316] transition-all p-1.5">
           {/* Temporarily Attached PDF Pill (Stays in composer until sent) */}
           {attachedFile && (
             <div className="mx-2 my-1.5 px-3 py-1.5 rounded-xl bg-orange-50 dark:bg-orange-950/40 border border-orange-200 dark:border-orange-800/60 flex items-center justify-between text-xs">
@@ -834,7 +925,7 @@ function ChatContent() {
               </button>
 
               {isDocDropdownOpen && (
-                <div className="absolute bottom-full left-0 mb-2 w-80 rounded-2xl bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-800 shadow-xl p-2 z-50 text-xs space-y-1">
+                <div className="absolute bottom-full left-0 mb-2 w-80 rounded-2xl bg-popover text-popover-foreground border border-border shadow-xl p-2 z-50 text-xs space-y-1">
                   <div className="px-2.5 py-1.5 flex items-center justify-between border-b border-slate-100 dark:border-slate-800">
                     <span className="font-bold text-slate-700 dark:text-slate-200">
                       Search Scope (Document Library)

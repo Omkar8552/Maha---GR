@@ -24,11 +24,25 @@ from app.database.models import (
     DocumentVersion,
     Message,
     ProcessingJob,
+    SavedSummary,
     User,
 )
 
 
 # ── Users ────────────────────────────────────────────────────────────
+
+async def generate_unique_username(session: AsyncSession, base: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_]", "_", (base or "citizen").lower()).strip("_") or "citizen"
+    slug = slug[:40]
+    candidate = slug
+    counter = 1
+    while True:
+        res = await session.execute(select(User.id).where(User.username == candidate))
+        if res.scalar_one_or_none() is None:
+            return candidate
+        candidate = f"{slug}_{counter}"
+        counter += 1
+
 
 async def get_or_create_default_user(session: AsyncSession) -> User:
     result = await session.execute(select(User).where(User.username == "demo_user"))
@@ -44,6 +58,27 @@ async def get_or_create_default_user(session: AsyncSession) -> User:
     session.add(user)
     await session.flush()
     return user
+
+
+async def claim_legacy_records_for_default_user(session: AsyncSession) -> None:
+    """
+    Non-destructive migration: attach any legacy documents or conversations
+    created before multi-user isolation (user_id IS NULL) to demo_user.
+    """
+    doc_null = (await session.execute(select(func.count(Document.id)).where(Document.user_id.is_(None)))).scalar() or 0
+    conv_null = (await session.execute(select(func.count(Conversation.id)).where(Conversation.user_id.is_(None)))).scalar() or 0
+    if doc_null == 0 and conv_null == 0:
+        return
+    default_user = await get_or_create_default_user(session)
+    if doc_null > 0:
+        await session.execute(
+            update(Document).where(Document.user_id.is_(None)).values(user_id=default_user.id)
+        )
+    if conv_null > 0:
+        await session.execute(
+            update(Conversation).where(Conversation.user_id.is_(None)).values(user_id=default_user.id)
+        )
+    await session.commit()
 
 
 # ── Departments ──────────────────────────────────────────────────────
@@ -95,7 +130,9 @@ async def create_document(session: AsyncSession, **kwargs) -> Document:
     return doc
 
 
-async def get_document_by_id(session: AsyncSession, doc_id: str) -> Optional[Document]:
+async def get_document_by_id(
+    session: AsyncSession, doc_id: str, user_id: Optional[int] = None
+) -> Optional[Document]:
     if not doc_id:
         return None
     doc_id_str = str(doc_id).strip()
@@ -111,28 +148,56 @@ async def get_document_by_id(session: AsyncSession, doc_id: str) -> Optional[Doc
             .options(selectinload(Document.department), selectinload(Document.versions))
             .where(or_(Document.doc_id == doc_id_str, Document.gr_number == doc_id_str))
         )
+    if user_id is not None:
+        stmt = stmt.where(Document.user_id == user_id)
     result = await session.execute(stmt)
     return result.scalars().first()
 
 
-async def get_document_by_hash(session: AsyncSession, file_hash: str) -> Optional[Document]:
+async def get_document_by_hash(
+    session: AsyncSession, file_hash: str, user_id: Optional[int] = None
+) -> Optional[Document]:
     if not file_hash:
         return None
-    result = await session.execute(
+    stmt = (
         select(Document)
         .options(selectinload(Document.department))
         .where(Document.file_hash == file_hash)
     )
+    if user_id is not None:
+        stmt = stmt.where(Document.user_id == user_id)
+    result = await session.execute(stmt)
     return result.scalars().first()
 
 
-async def get_document_by_filename(session: AsyncSession, filename: str) -> Optional[Document]:
-    result = await session.execute(
+async def get_document_by_source_url(
+    session: AsyncSession, source_url: str, user_id: Optional[int] = None
+) -> Optional[Document]:
+    if not source_url:
+        return None
+    stmt = (
+        select(Document)
+        .options(selectinload(Document.department))
+        .where(Document.source_url == source_url)
+    )
+    if user_id is not None:
+        stmt = stmt.where(Document.user_id == user_id)
+    result = await session.execute(stmt)
+    return result.scalars().first()
+
+
+async def get_document_by_filename(
+    session: AsyncSession, filename: str, user_id: Optional[int] = None
+) -> Optional[Document]:
+    stmt = (
         select(Document)
         .options(selectinload(Document.department))
         .where(Document.filename == filename)
         .order_by(Document.created_at.desc())
     )
+    if user_id is not None:
+        stmt = stmt.where(Document.user_id == user_id)
+    result = await session.execute(stmt)
     return result.scalars().first()
 
 
@@ -148,9 +213,12 @@ async def list_documents(
     sort_order: str = "desc",
     limit: int = 50,
     offset: int = 0,
+    user_id: Optional[int] = None,
 ) -> tuple[List[Document], int]:
     query = select(Document).options(selectinload(Document.department))
 
+    if user_id is not None:
+        query = query.where(Document.user_id == user_id)
     if department_id:
         query = query.where(Document.department_id == department_id)
     if status:
@@ -199,8 +267,10 @@ async def list_documents(
     return list(result.scalars().all()), total
 
 
-async def update_document(session: AsyncSession, doc_id: str, **kwargs) -> Optional[Document]:
-    doc = await get_document_by_id(session, doc_id)
+async def update_document(
+    session: AsyncSession, doc_id: str, user_id: Optional[int] = None, **kwargs
+) -> Optional[Document]:
+    doc = await get_document_by_id(session, doc_id, user_id=user_id)
     if not doc:
         return None
     for k, v in kwargs.items():
@@ -209,8 +279,10 @@ async def update_document(session: AsyncSession, doc_id: str, **kwargs) -> Optio
     return doc
 
 
-async def delete_document(session: AsyncSession, doc_id: str) -> bool:
-    doc = await get_document_by_id(session, doc_id)
+async def delete_document(
+    session: AsyncSession, doc_id: str, user_id: Optional[int] = None
+) -> bool:
+    doc = await get_document_by_id(session, doc_id, user_id=user_id)
     if not doc:
         return False
 
@@ -231,18 +303,31 @@ async def delete_document(session: AsyncSession, doc_id: str) -> bool:
     return True
 
 
-async def get_document_stats(session: AsyncSession) -> dict:
-    total_docs = (await session.execute(select(func.count(Document.id)))).scalar() or 0
+async def get_document_stats(session: AsyncSession, user_id: Optional[int] = None) -> dict:
+    doc_filter = [Document.user_id == user_id] if user_id is not None else []
+    conv_filter = [Conversation.user_id == user_id] if user_id is not None else []
+
+    total_docs = (await session.execute(select(func.count(Document.id)).where(*doc_filter))).scalar() or 0
     indexed_docs = (
-        await session.execute(select(func.count(Document.id)).where(Document.status == "indexed"))
+        await session.execute(
+            select(func.count(Document.id)).where(Document.status == "indexed", *doc_filter)
+        )
     ).scalar() or 0
     total_depts = (await session.execute(select(func.count(Department.id)))).scalar() or 0
-    total_chunks = (await session.execute(select(func.count(DocumentChunk.id)))).scalar() or 0
-    total_conversations = (await session.execute(select(func.count(Conversation.id)))).scalar() or 0
+
+    chunk_stmt = select(func.count(DocumentChunk.id)).join(Document, DocumentChunk.document_id == Document.id)
+    if doc_filter:
+        chunk_stmt = chunk_stmt.where(*doc_filter)
+    total_chunks = (await session.execute(chunk_stmt)).scalar() or 0
+
+    total_conversations = (
+        await session.execute(select(func.count(Conversation.id)).where(*conv_filter))
+    ).scalar() or 0
 
     recent_q = (
         select(Document)
         .options(selectinload(Document.department))
+        .where(*doc_filter)
         .order_by(Document.created_at.desc())
         .limit(5)
     )
@@ -345,8 +430,10 @@ async def create_conversation(
     return conv
 
 
-async def get_conversation(session: AsyncSession, conversation_id: str) -> Optional[Conversation]:
-    result = await session.execute(
+async def get_conversation(
+    session: AsyncSession, conversation_id: str, user_id: Optional[int] = None
+) -> Optional[Conversation]:
+    stmt = (
         select(Conversation)
         .options(
             selectinload(Conversation.messages),
@@ -354,21 +441,27 @@ async def get_conversation(session: AsyncSession, conversation_id: str) -> Optio
         )
         .where(Conversation.conversation_id == conversation_id)
     )
+    if user_id is not None:
+        stmt = stmt.where(Conversation.user_id == user_id)
+    result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
 
-async def list_conversations(session: AsyncSession, limit: int = 50, offset: int = 0) -> List[Conversation]:
-    result = await session.execute(
-        select(Conversation)
-        .order_by(Conversation.updated_at.desc())
-        .limit(limit)
-        .offset(offset)
-    )
+async def list_conversations(
+    session: AsyncSession, limit: int = 50, offset: int = 0, user_id: Optional[int] = None
+) -> List[Conversation]:
+    stmt = select(Conversation)
+    if user_id is not None:
+        stmt = stmt.where(Conversation.user_id == user_id)
+    stmt = stmt.order_by(Conversation.updated_at.desc()).limit(limit).offset(offset)
+    result = await session.execute(stmt)
     return list(result.scalars().all())
 
 
-async def update_conversation(session: AsyncSession, conversation_id: str, **kwargs) -> Optional[Conversation]:
-    conv = await get_conversation(session, conversation_id)
+async def update_conversation(
+    session: AsyncSession, conversation_id: str, user_id: Optional[int] = None, **kwargs
+) -> Optional[Conversation]:
+    conv = await get_conversation(session, conversation_id, user_id=user_id)
     if not conv:
         return None
     for k, v in kwargs.items():
@@ -379,8 +472,10 @@ async def update_conversation(session: AsyncSession, conversation_id: str, **kwa
     return conv
 
 
-async def delete_conversation(session: AsyncSession, conversation_id: str) -> bool:
-    conv = await get_conversation(session, conversation_id)
+async def delete_conversation(
+    session: AsyncSession, conversation_id: str, user_id: Optional[int] = None
+) -> bool:
+    conv = await get_conversation(session, conversation_id, user_id=user_id)
     if not conv:
         return False
     await session.delete(conv)
@@ -480,3 +575,55 @@ async def update_processing_job(session: AsyncSession, job_id: int, **kwargs) ->
         for k, v in kwargs.items():
             setattr(job, k, v)
         await session.flush()
+
+
+# ── Saved Summaries (Per-User Isolated) ──────────────────────────────
+
+async def create_saved_summary(
+    session: AsyncSession,
+    user_id: int,
+    document: Document,
+    language: str,
+    summary_type: str,
+    summary_markdown: str,
+    title: Optional[str] = None,
+) -> SavedSummary:
+    saved = SavedSummary(
+        user_id=user_id,
+        document_id=document.id,
+        doc_id_snapshot=document.doc_id,
+        title_snapshot=title or document.title_mr or document.title or document.filename,
+        language=language,
+        summary_type=summary_type,
+        summary_markdown=summary_markdown,
+    )
+    session.add(saved)
+    await session.flush()
+    return saved
+
+
+async def list_saved_summaries(
+    session: AsyncSession, user_id: int, doc_id: Optional[str] = None, limit: int = 30
+) -> List[SavedSummary]:
+    stmt = select(SavedSummary).where(SavedSummary.user_id == user_id)
+    if doc_id:
+        stmt = stmt.where(SavedSummary.doc_id_snapshot == doc_id)
+    stmt = stmt.order_by(SavedSummary.created_at.desc()).limit(limit)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def delete_saved_summary(session: AsyncSession, summary_id: str | int, user_id: int) -> bool:
+    if isinstance(summary_id, int) or (isinstance(summary_id, str) and summary_id.isdigit()):
+        cond = SavedSummary.id == int(summary_id)
+    else:
+        cond = SavedSummary.summary_id == str(summary_id)
+    res = await session.execute(
+        select(SavedSummary).where(cond, SavedSummary.user_id == user_id)
+    )
+    rec = res.scalar_one_or_none()
+    if not rec:
+        return False
+    await session.delete(rec)
+    await session.flush()
+    return True

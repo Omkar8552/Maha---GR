@@ -32,6 +32,7 @@ class ProcessedQuery:
     extracted_section: Optional[str] = None
     detected_intents: List[str] = field(default_factory=list)
     is_summary_query: bool = False
+    is_detail_requested: bool = False
     expanded_queries: List[str] = field(default_factory=list)
 
 
@@ -40,49 +41,63 @@ class QueryProcessor:
 
     DEPT_KEYWORDS = {
         "Urban Development": ["नगर विकास", "urban development", "शहरी विकास", "ud-30", "ud"],
-        "General Administration": ["सामान्य प्रशासन", "general administration", "सामान्य प्रशासि", "मासैक"],
+        "General Administration": ["सामान्य प्रशासन", "general administration", "सामान्य प्रशासि", "मासैक", "निवडणूक"],
         "Revenue": ["महसूल", "revenue", "राजस्व"],
-        "Education": ["शिक्षण", "education", "शिक्षा", "तांत्रिक शिक्षण"],
+        "Education": ["शिक्षण", "education", "शिक्षा", "तांत्रिक शिक्षण", "शालेय शिक्षण", "स्कूल शिक्षा"],
         "Home": ["गृह", "home"],
-        "Finance": ["वित्त", "finance", "अर्थसंकल्प"],
+        "Finance": ["वित्त", "finance", "अर्थसंकल्प", "कोषागार"],
+        "Agriculture": ["कृषी", "कृषि", "agriculture", "फळबाग", "शेतकरी", "किसान"],
+        "Rural Development": ["ग्रामविकास", "ग्राम विकास", "rural development", "ग्रामीण विकास"],
+        "Law and Judiciary": ["विधी व न्याय", "विधि व न्याय", "law and judiciary"],
+        "Co-operation": ["सहकार", "co-operation", "cooperation"],
+        "Health": ["आरोग्य", "health", "सार्वजनिक आरोग्य", "स्वास्थ्य"],
+        "Skill Development": ["कौशल्य विकास", "skill development", "कौशल विकास"],
     }
 
     INTENT_PATTERNS = {
         "summary": [
             r"\b(?:summarize|summary|overview|brief|takeaways|explain this gr|about this document)\b",
-            r"(?:सारांश|समजावून सांगा|थोडक्यात सांगा|माहिती द्या|गोषवारा|विवरण|हा जीआर काय)",
+            r"(?:सारांश|समजावून सांगा|थोडक्यात सांगा|सविस्तर माहिती|गोषवारा|विवरण|हा जीआर काय|या शासन निर्णयाचा विषय|संक्षेप में|सारांश बता|सारांश दें|इस आदेश के बारे में)",
         ],
         "date_timeline": [
-            r"\b(?:when|date|timeline|published|issued date|order date|dated)\b",
-            r"(?:दिनांक|तारीख|कधी|केव्हा|वेळ|वर्ष|जारी केला|कधीचा आहे)",
+            r"\b(?:when|date|timeline|published|issued date|order date|dated|deadline|validity|duration|period|last date)\b",
+            r"(?:दिनांक|तारीख|तिथि|कधी|केव्हा|(?<![\u0900-\u097F])कब(?![\u0900-\u097F])|वेळ|(?<![\u0900-\u097F])वर्ष(?![\u0900-\u097F])|जारी केला|जारी किया|कधीचा आहे|मुदत|कालावधी|अवधि|अंतिम तिथि|समय-सीमा|अखेरपर्यंत|पर्यंत|(?<![\u0900-\u097F])तक(?![\u0900-\u097F]))",
         ],
         "issuing_authority": [
-            r"\b(?:who issued|who released|who signed|issuing authority|which department|department|ministry|signed by|authority)\b",
-            r"(?:कोणी जारी केला|कोणता विभाग|विभाग|प्राधिकरण|सक्षम प्राधिकारी|निर्गमित करणारा|कार्यालय|स्वाक्षरी|सही कोणाची)",
+            r"\b(?:who issued|who released|who signed|issuing authority|which department|department|ministry|signed by|authority|responsibilit)\b",
+            r"(?:कोणी जारी केला|कोणता विभाग|किस विभाग|किसने जारी|विभाग|मंत्रालय|प्राधिकरण|सक्षम प्राधिकारी|निर्गमित करणारा|कार्यालय|स्वाक्षरी|हस्ताक्षर|सही कोणाची|जबाबदारी|जिम्मेदारी|अधिकारी)",
         ],
         "amount_budget": [
-            r"\b(?:amount|fund|funds|sanctioned|budget|grant|rupees|rs|allocation|cost|expenditure|financial)\b",
-            r"(?:निधी|अनुदान|रक्कम|रुपये|रु\.|तरतूद|खर्च|अर्थसंकल्प|वितरीत|किती निधी|किती रक्कम)",
+            r"\b(?:amount|fund|funds|sanctioned|budget|grant|rupees|rs|allocation|cost|expenditure|financial|honorarium|salary|subsidy|assistance)\b",
+            r"(?:निधी|अनुदान|रक्कम|राशि|कितनी राशि|कितना अनुदान|कितनी सहायता|वित्तीय सहायता|वित्तीय प्रावधान|बजट|रुपये|रु\.|तरतूद|प्रावधान|खर्च|अर्थसंकल्प|वितरीत|वितरित|किती निधी|किती रक्कम|मानधन|मानदेय|वेतन|भत्ता|शिष्यवृत्ती|छात्रवृत्ति|आर्थिक मदत)",
         ],
         "beneficiary_applicability": [
-            r"\b(?:who|whom|applicable|applies to|eligibility|eligible|beneficiary|beneficiaries|for whom)\b",
-            r"(?:कोणाला लागू|कोणासाठी|पात्रता|निकष|लाभार्थी|कोणास|कोणाला)",
+            r"\b(?:who|whom|applicable|applies to|eligibility|eligible|beneficiary|beneficiaries|for whom|qualify|criteria)\b",
+            r"(?:कोणाला लागू|कोणासाठी|पात्रता|निकष|मानदंड|लाभार्थी|कोणास|कोणाला|कोण पात्र|लागू राहील|अनुज्ञेय|नियुक्त|किसे|किसके लिए|कौन पात्र|किस पर लागू)",
+        ],
+        "required_documents": [
+            r"\b(?:required documents|documents needed|certificates|checklist|submit|papers)\b",
+            r"(?:आवश्यक कागदपत्रे|कागदपत्रे|कागजात|दस्तऐवज|दस्तावेज़|प्रमाणपत्र|सातबारा|उतारा|नकाशा|नक्शा|सादर करणे|प्रस्तुत करना)",
+        ],
+        "procedure_implementation": [
+            r"\b(?:how to apply|procedure|process|implementation|steps|how is it implemented|disbursement|apply)\b",
+            r"(?:अर्ज प्रक्रिया|आवेदन प्रक्रिया|कसा अर्ज|कैसे आवेदन|अंमलबजावणी|कार्यान्वयन|कार्यपद्धती|प्रक्रिया|प्रणाली|कसे केले|खर्ची|वितरण|भुगतान)",
         ],
         "restrictions_conditions": [
             r"\b(?:restriction|restrictions|condition|conditions|mandatory|requirement|requirements|rules|directions|instructions|mojani)\b",
-            r"(?:अट|अटी|शर्त|शर्ती|नियम|बंधन|मोजणी नकाशा|नियम व अटी|सूचना|दक्षता|काटेकोरपणे)",
+            r"(?:अट|अटी|शर्त|शर्तें|शर्ती|नियम|बंधन|अनिवार्य|मोजणी नकाशा|नियम व अटी|नियम एवं शर्तें|सूचना|दक्षता|काटेकोरपणे|पालन)",
         ],
         "reason_lapse": [
             r"\b(?:why|reason|reasons|grounds|how come)\b",
-            r"(?:का रद्द|का व्यपगत|कशामुळे|१० वर्षे|खरेदी सूचना|रद्द करण्याचे कारण|व्यपगत होण्याचे कारण|रद्द का|व्यपगत का)",
+            r"(?:का रद्द|का व्यपगत|कशामुळे|१० वर्षे|खरेदी सूचना|रद्द करण्याचे कारण|व्यपगत होण्याचे कारण|रद्द का|व्यपगत का|का करण्यात|क्यों|किस कारण|क्रय सूचना|१० वर्षों)",
         ],
         "reservation_status": [
             r"\b(?:lapsed|partly lapsed|cancelled|removed|status)\b",
-            r"(?:व्यपगत|अंशतः व्यपगत|पूर्ण रद्द|रद्द झाले काय)",
+            r"(?:व्यपगत|अंशतः व्यपगत|आंशिक रूप से व्यपगत|पूर्ण रद्द|रद्द झाले काय|समाप्त)",
         ],
         "reservation_purpose": [
             r"\b(?:purpose|why reserved|original reservation|college|technical college|subject)\b",
-            r"(?:प्रयोजन|कशासाठी आरक्षित|कारणासाठी आरक्षित|आरक्षित होती|आरक्षित करण्यात|आरक्षित|तांत्रिक महाविद्यालय|साईट क्र|आरक्षणाचा उद्देश|विषय)",
+            r"(?:प्रयोजन|किस प्रयोजन|आरक्षण|कशासाठी आरक्षित|कारणासाठी आरक्षित|आरक्षित होती|आरक्षित थी|आरक्षित करण्यात|आरक्षित|तांत्रिक महाविद्यालय|तकनीकी महाविद्यालय|साईट क्र|साइट नंबर|आरक्षणाचा उद्देश|विषय)",
         ],
         "court_order": [
             r"\b(?:court|high court|writ petition|judgment)\b",
@@ -90,13 +105,18 @@ class QueryProcessor:
         ],
         "legal_section": [
             r"\b(?:section|act|statute|law|article)\b",
-            r"(?:कलम|कायदा|अधिनियम|तरतूद|१२७)",
+            r"(?:कलम|धारा|कायदा|अधिनियम|तरतूद|कानून|१२७)",
         ],
         "gut_land": [
             r"\b(?:gut|survey|gat|site no)\b",
-            r"(?:गट|सर्व्हे|साईट क्र)",
+            r"(?:गट|सर्व्हे|सर्वे|साईट क्र|साइट नंबर|जमीन|भूमि)",
         ],
     }
+
+    DETAIL_REQUEST_PATTERNS = (
+        r"\b(?:in detail|detailed|explain thoroughly|elaborate|full details|step by step|complete breakdown)\b",
+        r"(?:सविस्तर|विस्तृत|विस्तार से|विस्तारपूर्वक|तपशीलवार|पूर्ण माहिती|समजावून सांगा)",
+    )
 
     def process(
         self, query: str, chat_history: Optional[List[dict]] = None
@@ -114,6 +134,7 @@ class QueryProcessor:
 
         intents = self._classify_intents(cleaned)
         is_summary = "summary" in intents
+        is_detail = any(re.search(pat, cleaned, re.IGNORECASE) for pat in self.DETAIL_REQUEST_PATTERNS)
 
         expansions = self._generate_expansions(cleaned, lang, context_entities, intents)
 
@@ -128,6 +149,7 @@ class QueryProcessor:
             extracted_section=section,
             detected_intents=intents,
             is_summary_query=is_summary,
+            is_detail_requested=is_detail,
             expanded_queries=expansions,
         )
 
@@ -141,13 +163,18 @@ class QueryProcessor:
 
         if devanagari_chars > latin_chars:
             marathi_markers = [
-                "आहे", "होती", "केले", "यांचा", "कोणत्या", "शासन", "निर्णय", "दिनांक",
-                "व्यपगत", "अटी", "जमीन", "गट", "करावे", "लागेल", "सांगा", "माहिती",
-                "कोणाला", "होईल", "किती", "निधी", "विभाग",
+                "आहे", "आहेत", "होती", "होता", "होते", "केले", "केली", "दिली", "दिले",
+                "यांचा", "यांची", "यांचे", "कोणत्या", "कोणता", "कोणते", "शासन", "निर्णय",
+                "दिनांक", "व्यपगत", "अटी", "जमीन", "गट", "करावे", "करावा", "लागेल",
+                "सांगा", "माहिती", "कोणाला", "होईल", "किती", "निधी", "विभाग", "बाबत",
+                "कसे", "कशी", "मिळते", "मिळणार", "असते", "मध्ये", "साठी", "नुसार",
+                "नाही", "नाहीत", "पात्रता", "लाभार्थी", "कागदपत्रे", "अर्ज", "मानधन",
             ]
             hindi_markers = [
-                "है", "था", "थी", "किए", "उनका", "किस", "फैसला", "शर्तें", "रद्द",
-                "होगी", "बताएं", "जानकारी", "दस्तावेज़", "कितना", "कब",
+                "है", "हैं", "था", "थी", "थे", "किए", "किया", "गया", "गई", "उनका", "किस",
+                "किसको", "फैसला", "शर्तें", "रद्द", "होगी", "होगा", "बताएं", "बताइए",
+                "जानकारी", "दस्तावेज़", "कितना", "कितनी", "कब", "कैसे", "कहाँ", "के लिए",
+                "द्वारा", "मिलेगा", "नहीं", "आवेदन", "पात्रता",
             ]
 
             mr_score = sum(1 for w in marathi_markers if w in text)
@@ -297,18 +324,44 @@ class QueryProcessor:
             "authority": "प्राधिकरण नियोजन प्राधिकरण विभाग शासन",
             "when": "दिनांक तारीख Date",
             "date": "दिनांक तारीख Date",
-            "amount": "रुपये निधी अनुदान तरतूद रु.",
-            "sanctioned": "मंजूर वितरीत अनुदान निधी",
-            "fund": "निधी अनुदान वितरीत अर्थसंकल्प",
+            "amount": "रुपये निधी अनुदान तरतूद मानधन रु.",
+            "sanctioned": "मंजूर वितरीत अनुदान निधी मान्यता",
+            "fund": "निधी अनुदान वितरीत अर्थसंकल्प बीम्स",
             "grants": "अनुदान निधी वितरण",
+            "honorarium": "मानधन वेतन भत्ता रुपये मासिक वार्षिक",
+            "मानधन": "honorarium Rs रुपये मासिक वार्षिक अनुज्ञेय",
+            "निधी": "fund grant अनुदान तरतूद रुपये वितरीत",
+            "अनुदान": "grant subsidy निधी वितरीत तरतूद",
+            "पात्रता": "eligibility criteria निकष अटी लाभार्थी अनुज्ञेय",
+            "लाभार्थी": "beneficiary पात्र व्यक्ती अधिकारी शेतकरी नागरिक",
+            "कागदपत्रे": "documents certificates मोजणी नकाशा सातबारा प्रमाणपत्र",
+            "अर्ज": "application प्रक्रिया सादर करणे अर्जदार",
+            "नियम": "rules अटी शर्ती नियमपुस्तिका तरतूद",
+            "जबाबदारी": "responsibility जबाबदारी अधिकारी विभाग प्राधिकरण",
+            "कालावधी": "period duration मुदत दिनांक तिमाही माहे पर्यंत",
+            "मुदत": "deadline period कालावधी दिनांक पर्यंत",
+            "अंमलबजावणी": "implementation अंमलबजावणी कार्यपद्धती प्रणाली",
+            "कार्यान्वयन": "implementation अंमलबजावणी कार्यपद्धती प्रणाली",
+            "राशि": "रुपये निधी अनुदान रक्कम amount grant मानधन रु.",
+            "शर्तें": "अटी नियम शर्ती conditions mandatory",
+            "तिथि": "दिनांक तारीख Date",
+            "कब": "दिनांक तारीख Date कधी",
+            "दस्तावेज़": "कागदपत्रे प्रमाणपत्र मोजणी नकाशा सातबारा documents",
+            "आवेदन": "अर्ज application सादर पोर्टल",
+            "किसान": "शेतकरी farmer farmers",
+            "छात्र": "विद्यार्थी student students",
+            "छात्रवृत्ति": "शिष्यवृत्ती scholarship",
+            "मानदेय": "मानधन honorarium रुपये",
             "sainik": "सैनिक कल्याण विभाग पुणे",
             "kalyan": "कल्याण विभाग",
             "vibhag": "विभाग शासन",
             "shasan": "शासन महाराष्ट्र",
-            "लागू": "वितरीत संबंधित विभाग अटी पात्रता",
-            "eligibility": "पात्रता अटी निकष नियम लागू",
+            "लागू": "वितरीत संबंधित विभाग अटी पात्रता अनुज्ञेय मान्यता",
+            "eligibility": "पात्रता अटी निकष नियम लागू अनुज्ञेय",
             "why": "कारण १० वर्षे भूसंपादन न झाल्याने खरेदी सूचना प्रस्तावना",
             "reason": "कारण प्रस्तावना कलम १२७(२)",
+            "मतदार": "मतदार याद्या पुनरीक्षण AERO ERO निवडणूक",
+            "निवडणूक": "election मतदार निवडणूक आयोग AERO ERO",
         }
 
         t_lower = text.lower()

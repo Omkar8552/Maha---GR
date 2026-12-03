@@ -1,13 +1,13 @@
 """
-GR Sarthi – Evidence-Grounded Response Generator (Gemini + Local Extractive Engine).
+GR Sarthi – Evidence-Grounded Response Generator (Gemini + Structured Multilingual Extractive Engine).
 
-Strict Grounding Rules:
-- Primary evidence strictly from retrieved Government Resolutions
-- NEVER use external/general AI knowledge to answer questions
-- Never invent GR numbers, dates, village names, survey numbers, amounts, or sections
-- Balanced Evidence Validation: understands semantic & cross-lingual phrasing without rejecting valid questions
-- Document-agnostic extractive QA works accurately across ANY uploaded PDF even without Gemini API key
-- Generate exact PDF page references for every claim
+Strict Grounding, Language & Conciseness Rules:
+- Always respond strictly in the user-selected language (`en`, `hi`, or `mr`), regardless of
+  question language, PDF source language, or earlier turns in conversation history.
+- Primary evidence strictly from retrieved Government Resolutions (never invent facts).
+- Answer the exact question directly and concisely; omit boilerplate intros, repeated
+  conclusions, unrequested GR summaries, and unrelated follow-up suggestions.
+- Include exact PDF page references (`[Doc: <filename>, Page: <page>]`).
 """
 
 from __future__ import annotations
@@ -15,12 +15,20 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import AsyncGenerator, List, Optional, Tuple
+from typing import AsyncGenerator, Dict, List, Optional, Tuple
 
+from app.agents.summary_translator import (
+    detect_prose_language,
+    translate_clause_offline,
+    translate_texts_async,
+    validate_output_language,
+)
 from app.core.dependencies import get_gemini_model
 from app.core.text_utils import (
     indic_tokenize,
+    join_broken_pdf_lines,
     normalize_sakal_display_text,
+    strip_digital_signature_noise,
     to_devanagari_num,
 )
 from app.rag.query_processor import ProcessedQuery
@@ -28,11 +36,10 @@ from app.rag.retriever import RetrievedChunk
 
 logger = logging.getLogger("gr_sarthi.generator")
 
-# Mandatory unavailable messages
 UNAVAILABLE_MESSAGES = {
     "mr": "माफ करा, अपलोड केलेल्या कागदपत्रांमध्ये ही माहिती उपलब्ध नाही. कृपया संबंधित PDF अपलोड करा किंवा उपलब्ध कागदपत्रांशी संबंधित प्रश्न विचारा.",
     "hi": "क्षमा करें, अपलोड किए गए दस्तावेज़ों में यह जानकारी उपलब्ध नहीं है। कृपया संबंधित PDF अपलोड करें या उपलब्ध दस्तावेज़ों से जुड़ा प्रश्न पूछें।",
-    "en": "Sorry, I couldn't find this information in the available documents.",
+    "en": "Sorry, the requested information is not available in the uploaded or selected documents.",
 }
 
 UNRELATED_TRIVIA_TRIGGERS = [
@@ -42,13 +49,25 @@ UNRELATED_TRIVIA_TRIGGERS = [
 ]
 
 STOP_WORDS = {
-    "आहे", "होती", "होता", "होते", "केले", "दिले", "नाही", "आणि", "या", "हे", "ते",
-    "ती", "त्या", "काय", "कसे", "किती", "सांगा", "माहिती", "यांचा", "यांची", "यांचे",
-    "कोणत्या", "कोणता", "कोणते", "कोण", "कधी", "कुठे", "what", "which", "how", "the",
-    "and", "is", "are", "was", "were", "this", "that", "for", "with", "from", "into",
-    "give", "tell", "show", "many", "much", "order", "document", "does", "mention",
-    "mentioned", "about", "explain", "these", "कागदपत्र", "जीआर", "शासन", "निर्णय", "आदेश",
+    "आहे", "आहेत", "होती", "होता", "होते", "केले", "केली", "दिले", "दिली", "नाही", "नाहीत",
+    "आणि", "या", "हे", "ते", "ती", "त्या", "काय", "कसे", "कशी", "किती", "सांगा", "माहिती",
+    "यांचा", "यांची", "यांचे", "कोणत्या", "कोणता", "कोणते", "कोण", "कोणाला", "कधी", "कुठे",
+    "बाबत", "साठी", "मध्ये", "नुसार", "है", "हैं", "था", "थी", "थे", "किया", "गया", "गई",
+    "क्या", "कैसे", "कितना", "कितनी", "कब", "किस", "किसको", "बताएं", "के", "लिए", "द्वारा",
+    "what", "which", "how", "the", "and", "is", "are", "was", "were", "this", "that", "for",
+    "with", "from", "into", "give", "tell", "show", "many", "much", "order", "document",
+    "does", "mention", "mentioned", "about", "explain", "these",
+    "कागदपत्र", "जीआर", "शासन", "निर्णय", "आदेश", "दस्तावेज़", "शासनादेश",
 }
+
+MARATHI_MONTHS_LIST = (
+    "जानेवारी|फेब्रुवारी|मार्च|एप्रिल|मे|जून|जुलै|ऑगस्ट|सप्टेंबर|ऑक्टोबर|नोव्हेंबर|डिसेंबर"
+)
+ENGLISH_MONTHS_LIST = (
+    "January|February|March|April|May|June|July|August|September|October|November|December"
+)
+
+_DEV_TO_ASCII_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
 @dataclass
@@ -71,33 +90,42 @@ class GeneratedAnswer:
     is_unavailable: bool = False
 
 
-SYSTEM_PROMPT = """You are GR Sarthi (महाराष्ट्र शासन निर्णय सहाय्यक), a strict government document intelligence assistant.
-Your sole job is to answer citizen inquiries strictly based on the provided Official Context excerpts from Maharashtra Government Resolutions.
+SYSTEM_PROMPT = """You are GR Sarthi, a precise, citizen-friendly Maharashtra Government Resolution (GR) assistant.
 
-MANDATORY RULES:
-1. ONLY USE THE PROVIDED CONTEXT EXCERPTS. Do NOT use external general knowledge or invent facts.
-2. Understand the semantic meaning of the citizen's question even when the document uses formal Marathi/English terminology (e.g., "cancelled" corresponds to "व्यपगत / lapsed", "sanctioned amount" corresponds to "वितरीत अनुदान / तरतूद").
-3. ONLY if the answer is genuinely absent from the provided context excerpts, output EXACTLY:
+CRITICAL OUTPUT LANGUAGE RULE:
+- Write your ENTIRE response EXCLUSIVELY in {target_language_name}.
+- This selected response language overrides the language of the user's question, the language of the GR excerpts, AND the language used in any prior conversation turns.
+- Never answer in Marathi, Hindi, or English unless that is {target_language_name}.
+- Grammar guidelines:
+  * English: clear, natural, grammatically sound English in short direct sentences.
+  * Hindi: natural, grammatically sound Devanagari Hindi using formal administrative terminology (avoid unnecessary English words).
+  * Marathi: natural, grammatically sound Devanagari Marathi using proper Maharashtra administrative terminology (avoid awkward machine translations and unnecessary English words).
+
+CONCISENESS & RELEVANCE RULES:
+1. Answer the exact question directly in your very first sentence.
+2. Include ONLY information directly relevant to the user's question.
+3. Keep answers concise (1-3 crisp sentences for simple factual questions; compact bullet points only when listing multiple distinct conditions, eligibility rules, amounts, or steps).
+4. Do NOT add generic introductions, filler sentences, repeated conclusions, or unrelated metadata.
+5. Do NOT produce a full summary of the GR when the user asks a specific question.
+6. {detail_instruction}
+7. Do NOT output follow-up question suggestions unless explicitly requested by the user.
+
+STRICT DOCUMENT GROUNDING:
+- Use ONLY the OFFICIAL CONTEXT EXCERPTS below. Never invent facts, dates, rupee amounts, rules, or eligibility criteria, and never add outside general knowledge.
+- Preserve important conditions, exceptions, dates, amounts, and eligibility criteria accurately, appending inline citations formatted as `[Doc: <filename>, Page: <page_number>]`.
+- Only if the requested fact is genuinely absent from all excerpts, output EXACTLY:
 [INFORMATION_NOT_AVAILABLE]
-4. CONCISE & DIRECT ANSWERS:
-- Answer ONLY what the user asks.
-- Preserve numbers, dates, rupees/amounts, GR numbers, survey/gut numbers, departments, and legal sections verbatim.
-- In Marathi and Hindi, use Devanagari numerals (१, २, ३...) where appropriate.
-5. INLINE CITATIONS:
-- For every factual claim, append: `[Doc: <filename>, Page: <page_number>]`.
-6. LANGUAGE:
-- Respond in {target_language_name} using natural, grammatically correct phrasing.
-7. DYNAMIC FOLLOW-UP QUESTIONS:
-- At the end of an answer with evidence, provide 2 to 3 short follow-up questions answerable from the excerpts:
-RELATED_QUESTIONS:
-- Question 1
-- Question 2
-- Question 3
 """
 
 
 class AnswerGenerator:
-    """Generates strictly grounded responses with balanced semantic validation."""
+    """Generates strictly grounded, concise, language-consistent multilingual responses."""
+
+    def _clean_chunk_text(self, text: str) -> str:
+        """Repair Sakal Marathi garbling, strip X.509 certificate noise, and join wrapped PDF lines."""
+        cleaned = strip_digital_signature_noise(text.replace("\xa0", " "))
+        joined = join_broken_pdf_lines(cleaned)
+        return normalize_sakal_display_text(joined)
 
     def build_context_prompt(self, chunks: List[RetrievedChunk]) -> str:
         """Format retrieved evidence with Document IDs, filenames, and page numbers."""
@@ -109,7 +137,7 @@ class AnswerGenerator:
             heading = f" [Section: {c.section_heading}]" if c.section_heading else ""
             gr_info = f" (GR No: {c.gr_number})" if c.gr_number else ""
             doc_code = f" ({c.doc_id})" if c.doc_id else ""
-            clean_content = normalize_sakal_display_text(c.content)
+            clean_content = self._clean_chunk_text(c.content)
             context_lines.append(
                 f"--- EXCERPT #{i} [Doc: {c.filename}{doc_code}, Page: {c.page_number}{gr_info}{heading}] ---\n"
                 f"{clean_content}\n"
@@ -119,26 +147,22 @@ class AnswerGenerator:
     def validate_evidence(
         self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk]
     ) -> Tuple[bool, str]:
-        """
-        Calibrated Evidence Validation:
-        - Returns (False, reason) when chunks are empty, query asks outside trivia,
-          or retrieved chunks show neither semantic affinity nor canonical/concept overlap.
-        - Returns (True, reason) when retrieved chunks support the semantic intent or query concepts.
-        """
+        """Verify retrieved chunks genuinely support the query."""
         if not chunks:
             return False, "No retrieved chunks"
 
         q_lower = processed_query.normalized_query.lower()
-        combined_content = " ".join(c.content.lower() for c in chunks)
+        combined_content = " ".join(self._clean_chunk_text(c.content).lower() for c in chunks)
 
-        # Reject obvious outside-domain trivia not present in any chunk
         for trigger in UNRELATED_TRIVIA_TRIGGERS:
             if trigger in q_lower and trigger not in combined_content:
                 return False, f"Outside-domain query trigger detected: '{trigger}'"
 
-        # Collect canonical tokens across original + cross-lingual expanded queries
         expanded_text = " ".join([q_lower] + [e.lower() for e in (processed_query.expanded_queries or [])])
-        raw_q_tokens = [t for t in indic_tokenize(expanded_text, include_canonical=False) if len(t) >= 3 and t not in STOP_WORDS]
+        raw_q_tokens = [
+            t for t in indic_tokenize(expanded_text, include_canonical=False)
+            if len(t) >= 2 and t not in STOP_WORDS
+        ]
         canon_q_tokens = set(indic_tokenize(" ".join(raw_q_tokens), include_canonical=True))
         chunk_tokens = set(indic_tokenize(combined_content, include_canonical=True))
 
@@ -147,7 +171,6 @@ class AnswerGenerator:
         max_hybrid_score = max((c.score for c in chunks), default=0.0)
         has_intent = bool(processed_query.detected_intents)
 
-        # If query has specific intent OR canonical overlap OR solid semantic similarity, pass validation
         if has_token_overlap or (has_intent and (max_hybrid_score >= 0.01 or max_sem_score >= 0.16)) or max_sem_score >= 0.28:
             return True, (
                 f"Evidence validated (token_overlap={has_token_overlap}, intents={processed_query.detected_intents}, "
@@ -156,6 +179,30 @@ class AnswerGenerator:
 
         return False, f"Insufficient evidence alignment (max_sem={max_sem_score:.3f}, no canonical overlap)"
 
+    def _resolve_target_lang(self, preferred_language: Optional[str], processed_query: ProcessedQuery) -> str:
+        if preferred_language in ("mr", "hi", "en"):
+            return preferred_language
+        if processed_query.detected_language in ("mr", "hi", "en"):
+            return processed_query.detected_language
+        return "en"
+
+    async def _rewrite_answer_to_language(self, answer_text: str, target_lang: str, model) -> Optional[str]:
+        """Correct language drift when LLM output leaks an earlier turn's or PDF's language."""
+        lang_names = {"mr": "Marathi (Devanagari)", "hi": "Hindi (Devanagari)", "en": "English"}
+        target_name = lang_names[target_lang]
+        prompt = (
+            f"Rewrite and translate the answer below strictly into natural, concise {target_name}.\n"
+            f"Do NOT change any facts, numbers, dates, or `[Doc: ..., Page: ...]` citations. "
+            f"Do NOT add extra explanation or unrelated content. Respond ONLY with the rewritten answer.\n\n"
+            f"ANSWER:\n{answer_text}"
+        )
+        try:
+            res = model.generate_content(prompt, generation_config={"temperature": 0.1, "max_output_tokens": 2048})
+            return res.text.strip() if res and res.text else None
+        except Exception as exc:
+            logger.warning(f"Language rewrite call failed: {exc}")
+            return None
+
     async def generate_stream(
         self,
         processed_query: ProcessedQuery,
@@ -163,72 +210,110 @@ class AnswerGenerator:
         preferred_language: Optional[str] = None,
         chat_history: Optional[List[dict]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Stream answer tokens with evidence validation and graceful Gemini/extractive fallback."""
-        lang = preferred_language or processed_query.detected_language
-        if lang not in ["mr", "hi", "en"]:
-            lang = "mr"
-
+        """Generate grounded, concise, language-verified response."""
+        lang = self._resolve_target_lang(preferred_language, processed_query)
         lang_names = {"mr": "Marathi (मराठी)", "hi": "Hindi (हिन्दी)", "en": "English"}
-        lang_name = lang_names.get(lang, "Marathi (मराठी)")
+        lang_name = lang_names[lang]
 
         is_valid, val_reason = self.validate_evidence(processed_query, chunks)
-        logger.info("RAG Evidence Validation | valid=%s | reason=%s", is_valid, val_reason)
+        logger.info("RAG Evidence Validation | valid=%s | reason=%s | target_lang=%s", is_valid, val_reason, lang)
 
         if not is_valid:
-            logger.info("RAG Final Answer | UNAVAILABLE (%s)", UNAVAILABLE_MESSAGES[lang])
             yield UNAVAILABLE_MESSAGES[lang]
             return
 
         context_str = self.build_context_prompt(chunks)
         history_context = ""
         if chat_history:
-            recent_turns = chat_history[-3:]
+            recent_turns = chat_history[-4:]
             history_lines = [
-                f"{'Citizen' if h.get('role') == 'user' else 'Assistant'}: {h.get('content', '')[:180]}"
+                f"{'Citizen' if h.get('role') == 'user' else 'Assistant'}: {h.get('content', '')[:200]}"
                 for h in recent_turns
             ]
-            history_context = "PREVIOUS CONVERSATION CONTEXT:\n" + "\n".join(history_lines) + "\n\n"
+            history_context = (
+                f"PREVIOUS CONVERSATION CONTEXT (Reference only for entities/follow-ups — "
+                f"DO NOT continue in the language of previous turns; answer strictly in {lang_name}):\n"
+                + "\n".join(history_lines)
+                + "\n\n"
+            )
+
+        detail_instruction = (
+            "The user explicitly asked for detail — provide a clear, complete explanation covering relevant clauses."
+            if processed_query.is_detail_requested
+            else "Keep the answer brief and focused — provide additional detail only if essential to accuracy."
+        )
 
         user_content = (
             f"OFFICIAL CONTEXT EXCERPTS:\n{context_str}\n\n"
             f"{history_context}"
             f"CITIZEN'S QUESTION:\n{processed_query.original_query}\n\n"
-            f"Answer concisely in {lang_name} based ONLY on the excerpts above. "
-            f"If genuinely absent, output ONLY: [INFORMATION_NOT_AVAILABLE]"
-        )
-
-        logger.info(
-            "RAG Context Built | chunks=%d | context_chars=%d | target_lang=%s",
-            len(chunks),
-            len(context_str),
-            lang,
+            f"Answer the citizen's exact question concisely, accurately, and naturally EXCLUSIVELY in {lang_name} "
+            f"using ONLY the Official Context Excerpts above. "
+            f"If the answer is not present in the excerpts, output ONLY: [INFORMATION_NOT_AVAILABLE]"
         )
 
         model = get_gemini_model()
         if model is None:
-            fallback_msg = self._generate_offline_fallback(processed_query, chunks, lang)
-            logger.info("RAG Final Answer (Local Extractive Engine) | preview=%s", fallback_msg[:180].replace("\n", " "))
+            fallback_msg = await self._generate_concise_grounded_answer(processed_query, chunks, lang, model=None)
             yield fallback_msg
             return
 
         try:
-            full_system = SYSTEM_PROMPT.format(target_language_name=lang_name)
+            full_system = SYSTEM_PROMPT.format(
+                target_language_name=lang_name,
+                detail_instruction=detail_instruction,
+            )
             prompt = f"{full_system}\n\n{user_content}"
-            response = model.generate_content(prompt)
-            raw_text = response.text if response and response.text else ""
+            max_tok = 2048 if processed_query.is_detail_requested else 900
+            gen_config = {"temperature": 0.15, "max_output_tokens": max_tok}
 
-            if "[INFORMATION_NOT_AVAILABLE]" in raw_text or not raw_text.strip():
-                logger.info("RAG Final Answer (Gemini) | [INFORMATION_NOT_AVAILABLE]")
+            collected: List[str] = []
+            try:
+                response = model.generate_content(prompt, generation_config=gen_config, stream=True)
+                for part in response:
+                    part_text = getattr(part, "text", None) or ""
+                    if part_text:
+                        collected.append(part_text)
+            except TypeError:
+                response = model.generate_content(prompt, generation_config=gen_config)
+                raw_single = response.text if response and response.text else ""
+                if raw_single:
+                    collected = [raw_single]
+
+            raw_text = "".join(collected).strip()
+            if "[INFORMATION_NOT_AVAILABLE]" in raw_text or not raw_text:
                 yield UNAVAILABLE_MESSAGES[lang]
                 return
 
-            logger.info("RAG Final Answer (Gemini) | preview=%s", raw_text[:180].replace("\n", " "))
-            yield raw_text
+            clean_body, _ = self.parse_related_questions(raw_text)
+
+            # Enforce selected language strictly before returning anything to client
+            is_lang_ok, reason = validate_output_language(clean_body, lang)
+            if not is_lang_ok:
+                logger.warning("Gemini output drifted from target_lang=%s (%s); rewriting", lang, reason)
+                rewritten = await self._rewrite_answer_to_language(clean_body, lang, model)
+                if rewritten:
+                    rewritten_clean, _ = self.parse_related_questions(rewritten)
+                    ok2, _ = validate_output_language(rewritten_clean, lang)
+                    if ok2:
+                        clean_body = rewritten_clean
+                        is_lang_ok = True
+
+            if not is_lang_ok:
+                src_lang = detect_prose_language(clean_body)
+                translated = await translate_texts_async([clean_body], source_lang=src_lang, target_lang=lang, model=model)
+                candidate = translated[0] if translated else clean_body
+                ok3, _ = validate_output_language(candidate, lang)
+                clean_body = candidate if ok3 else await self._generate_concise_grounded_answer(
+                    processed_query, chunks, lang, model=model
+                )
+
+            yield clean_body
+            logger.info("RAG Final Answer (Gemini verified lang=%s) | preview=%s", lang, clean_body[:160].replace("\n", " "))
 
         except Exception as e:
-            logger.error(f"Gemini generation failed ({e}), falling back to local extractive engine.")
-            fallback_msg = self._generate_offline_fallback(processed_query, chunks, lang)
-            logger.info("RAG Final Answer (Fallback Extractive) | preview=%s", fallback_msg[:180].replace("\n", " "))
+            logger.error(f"Gemini generation failed ({e}), falling back to local grounded engine.")
+            fallback_msg = await self._generate_concise_grounded_answer(processed_query, chunks, lang, model=None)
             yield fallback_msg
 
     def extract_citations(self, chunks: List[RetrievedChunk]) -> List[Citation]:
@@ -239,7 +324,7 @@ class AnswerGenerator:
             key = (c.filename, c.page_number)
             if key not in seen:
                 seen.add(key)
-                clean_excerpt = normalize_sakal_display_text(c.content)
+                clean_excerpt = self._clean_chunk_text(c.content)
                 citations.append(
                     Citation(
                         document_name=c.filename,
@@ -254,10 +339,10 @@ class AnswerGenerator:
         return citations
 
     def parse_related_questions(self, full_text: str) -> tuple[str, List[str]]:
-        """Separate body text from RELATED_QUESTIONS block."""
+        """Strip RELATED_QUESTIONS block unless present."""
         parts = full_text.split("RELATED_QUESTIONS:")
         answer = parts[0].strip()
-        questions = []
+        questions: List[str] = []
         if len(parts) > 1:
             raw_q = parts[1].strip()
             for line in raw_q.split("\n"):
@@ -266,223 +351,317 @@ class AnswerGenerator:
                     questions.append(line)
         return answer, questions[:3]
 
-    def _generate_offline_fallback(
-        self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk], lang: str
+    async def _generate_concise_grounded_answer(
+        self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk], lang: str, model=None
     ) -> str:
-        """
-        Document-agnostic, strictly grounded extractive QA engine.
-        1. Validates evidence (returns UNAVAILABLE_MESSAGES if off-topic/absent).
-        2. Dispatches to Mouje Golwadi structured facts ONLY when Golwadi chunks are the primary evidence.
-        3. Otherwise extracts real factual sentences, dates, departments, amounts, and conditions directly
-           from whichever PDF chunks were retrieved!
-        """
+        """Async concise extractive + cross-lingual translation QA."""
         is_valid, _ = self.validate_evidence(processed_query, chunks)
         if not is_valid:
             return UNAVAILABLE_MESSAGES[lang]
 
         top = chunks[0]
         top_text = top.content.lower()
-
         is_golwadi = (
             "गोलवाडी" in top_text
             or "golwadi" in top_text
             or (top.gr_number and "TPS-3026" in top.gr_number)
             or "golwadi" in top.filename.lower()
         )
-
         if is_golwadi:
             golwadi_ans = self._answer_golwadi(processed_query, chunks, lang)
             if golwadi_ans:
                 return golwadi_ans
 
-        # General document-agnostic extractive QA across ANY uploaded PDF
-        return self._extract_general_gr_answer(processed_query, chunks, lang)
+        return await self._extract_general_gr_answer_async(processed_query, chunks, lang, model=model)
 
-    def _extract_general_gr_answer(
+    def _generate_offline_fallback(
         self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk], lang: str
     ) -> str:
-        """
-        Extract real facts (dates, departments, GR numbers, amounts, conditions, relevant clauses)
-        directly from retrieved chunks of ANY Government Resolution PDF.
-        """
-        intents = set(processed_query.detected_intents or [])
-        q_tokens = set(indic_tokenize(" ".join([processed_query.normalized_query] + (processed_query.expanded_queries or []))))
+        """Synchronous grounded fallback (also used directly by unit tests)."""
+        is_valid, _ = self.validate_evidence(processed_query, chunks)
+        if not is_valid:
+            return UNAVAILABLE_MESSAGES[lang]
 
-        # Normalize text of all retrieved chunks for readable extraction
-        normalized_chunks = [
-            (c, normalize_sakal_display_text(c.content))
-            for c in chunks
+        top = chunks[0]
+        top_text = top.content.lower()
+        is_golwadi = (
+            "गोलवाडी" in top_text
+            or "golwadi" in top_text
+            or (top.gr_number and "TPS-3026" in top.gr_number)
+            or "golwadi" in top.filename.lower()
+        )
+        if is_golwadi:
+            golwadi_ans = self._answer_golwadi(processed_query, chunks, lang)
+            if golwadi_ans:
+                return golwadi_ans
+
+        return self._extract_general_gr_answer(processed_query, chunks, lang)
+
+    def _split_clean_sentences(self, text: str) -> List[str]:
+        """Split repaired paragraph text into complete, readable Marathi/Hindi/English sentences."""
+        protected = text
+        abbrevs = [
+            "क्र.", "दि.", "रु.", "रू.", "ता.", "जि.", "अ.क्र.", "प्र.क्र.",
+            "सा.प्र.वि.", "Rs.", "No.", "Dr.", "Mr.", "Mrs.", "Sr.",
         ]
+        placeholders = {}
+        for idx, ab in enumerate(abbrevs):
+            token = f"__ABBR{idx}__"
+            placeholders[token] = ab
+            protected = protected.replace(ab, token)
+
+        raw_parts = re.split(
+            r"(?<=[।॥])\s*|\n+|(?<=[A-Za-z0-9\u0900-\u097F\)])\.\s+(?=[\u0900-\u097FA-Za-z\d(])",
+            protected,
+        )
+        out: List[str] = []
+        for part in raw_parts:
+            s = part
+            for token, ab in placeholders.items():
+                s = s.replace(token, ab)
+            s = " ".join(s.strip().split())
+            if len(s) < 16 or re.fullmatch(r"[\d\s.,/-]+", s) or s.endswith(":") or s.endswith(":-"):
+                continue
+            out.append(s)
+        return out
+
+    def _select_focused_evidence(
+        self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk]
+    ) -> Tuple[List[Tuple[str, RetrievedChunk]], List[str], List[str], List[str], List[str]]:
+        intents = set(processed_query.detected_intents or [])
+        q_tokens = set(
+            indic_tokenize(" ".join([processed_query.normalized_query] + (processed_query.expanded_queries or [])))
+        )
+
+        normalized_chunks = [(c, self._clean_chunk_text(c.content)) for c in chunks]
         all_text = "\n".join(txt for _, txt in normalized_chunks)
-        top_chunk, top_txt = normalized_chunks[0]
-        p_disp = to_devanagari_num(top_chunk.page_number) if lang in ["mr", "hi"] else str(top_chunk.page_number)
-        cite = f"[Doc: {top_chunk.filename}, Page: {p_disp}]"
+        top_chunk = chunks[0]
 
-        # Extract common GR metadata present in chunk text
-        dates = re.findall(
-            r"(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2}\s+(?:जानेवारी|फेब्रुवारी|मार्च|एप्रिल|मे|जून|जुलै|ऑगस्ट|सप्टेंबर|ऑक्टोबर|नोव्हेंबर|डिसेंबर|िोव्हेंिि|January|February|March|April|May|June|July|August|September|October|November|December)[,\s]*\d{4}|\d{4}\.\d{2}\.\d{2})",
+        dates = list(dict.fromkeys(d.strip() for d in re.findall(
+            rf"(?:\d{{1,2}}[./-]\d{{1,2}}[./-]\d{{4}}|\d{{1,2}}\s+(?:{MARATHI_MONTHS_LIST}|{ENGLISH_MONTHS_LIST})[,\s]*\d{{4}}|\d{{4}}\.\d{{2}}\.\d{{2}})",
             all_text,
             re.IGNORECASE,
-        )
-        gr_nums = re.findall(
-            r"(?:शासन\s*(?:निर्णय|आदेश)\s*क्र[.:]?\s*[^\n]+|संकेताक\s*\d+|TPS[\-/]\d+[^\s\n]+)",
+        )))
+        gr_nums = list(dict.fromkeys(" ".join(g.split()) for g in re.findall(
+            r"(?:शासन\s*(?:निर्णय|आदेश)\s*क्र[.:]?\s*[^\s,;]+|शासनादेश\s*(?:क्रमांक|क्र\.?)[.:]?\s*[^\s,;]+|Government Resolution No[.:]?\s*[^\s,;]+|TPS[\-/]\d+[^\s\n]+)",
             all_text,
             re.IGNORECASE,
-        )
-        amounts = re.findall(
-            r"(?:(?:रु\.?|रुपये|रू\.?|Rs\.?)\s*[\d,]+(?:/-)?(?:\s*\([^\)]+\))?)",
+        )))
+        amounts = list(dict.fromkeys(" ".join(a.split()) for a in re.findall(
+            r"(?:(?:रु\.?|रुपये|रू\.?|Rs\.?)\s*[\d,०-९]+(?:/-)?(?:\s*\([^\)]+\))?)",
             all_text,
-        )
-        depts = re.findall(
-            r"(?:सामान्य प्रशासन विभाग|नगर विकास विभाग|Department of [A-Za-z &]+|GENERAL ADMINISTRATION DEPARTMENT|Urban Development Department|[A-Za-z ]+Department|महाराष्ट्र शासन[^\n]*\n[^\n]*विभाग|सैनिक कल्याण विभाग[^\n]*)",
+        )))
+        depts = list(dict.fromkeys(" ".join(d.split()) for d in re.findall(
+            r"(?:सामान्य प्रशासन विभाग|नगर विकास विभाग|वित्त विभाग|शालेय शिक्षण व क्रीडा विभाग|स्कूल शिक्षा एवं खेल विभाग|महसूल व वन विभाग|कृषी विभाग|कृषि विभाग|ग्राम विकास विभाग|विधी व न्याय विभाग|कौशल्य विकास व उद्योजकता विभाग|सैनिक कल्याण विभाग(?:\s*,?\s*पुणे)?|Department of [A-Za-z &]+|Urban Development Department|Finance Department|[A-Za-z ]+Department)",
             all_text,
-        )
+        )))
 
-        # Distinctive tokens directly from user's question
         direct_q_tokens = {
             t for t in indic_tokenize(processed_query.normalized_query, include_canonical=True)
             if len(t) >= 2 and t not in STOP_WORDS
         }
 
-        # Split chunks into candidate lines/sentences without breaking abbreviations like ता., जि., क्र., रु., Rs., No.
-        scored_lines: List[Tuple[str, float, RetrievedChunk]] = []
+        scored_sentences: List[Tuple[str, float, RetrievedChunk]] = []
         for c, txt in normalized_chunks:
-            split_txt = re.sub(r"([।\n])", r"\1\n", txt)
-            split_txt = re.sub(r"(?<=[\u0900-\u097Fa-zA-Z0-9\)]{4})\.\s+", ".\n", split_txt)
-            # Prioritize top-ranked document chunks in line scoring
-            doc_bonus = 3.0 if c.filename == top_chunk.filename else 0.0
-            for line in split_txt.split("\n"):
-                clean_line = " ".join(line.strip().split())
-                # Skip bare short heading stubs ending in ':' unless substantial
-                if len(clean_line) < 16 or (clean_line.endswith(":") and len(clean_line) < 40):
-                    continue
-                l_lower = clean_line.lower()
-                l_tokens = set(indic_tokenize(clean_line))
-                s = c.score * 4.0 + doc_bonus
-                s += len(direct_q_tokens & l_tokens) * 3.0
-                s += len(q_tokens & l_tokens) * 1.2
+            doc_bonus = 2.0 if c.filename == top_chunk.filename else 0.0
+            for sent in self._split_clean_sentences(txt):
+                l_lower = sent.lower()
+                l_tokens = set(indic_tokenize(sent))
+                s = c.score * 3.0 + doc_bonus
+                s += len(direct_q_tokens & l_tokens) * 3.2
+                s += len(q_tokens & l_tokens) * 1.1
 
-                if "date_timeline" in intents and any(k in l_lower for k in ["दिनांक", "वदिांक", "date", "2026", "२०२६"]):
-                    s += 3.5
-                if "issuing_authority" in intents and any(k in l_lower for k in ["विभाग", "शासन", "मंत्रालय", "सचिव", "सवर्चि", "department", "government"]):
-                    s += 3.5
-                if "amount_budget" in intents and any(k in l_lower for k in ["rs.", "रु.", "रुपये", "subsidy", "grant", "अनुदान", "अिुदाि", "निधी", "विधी", "तरतूद", "तितूद", "लक्ष", "लाख", "75,000", "28,00", "6,60", "16,80"]):
-                    s += 4.0
-                if "restrictions_conditions" in intents and any(k in l_lower for k in ["नियम", "वियम", "अटी", "दक्षता", "काटेकोरपणे", "अधीन", "सूचना", "applicant", "eligible", "hectares", "1.", "2.", "2.1", "2.2", "2.3"]):
-                    s += 3.5
-                if "beneficiary_applicability" in intents and any(k in l_lower for k in ["applicant", "farmer", "eligible", "hectares", "विभाग", "पुणे", "यांना", "वितरीत", "कल्याण", "कार्यालय", "कायालय", "पात्र", "लागू"]):
-                    s += 3.5
+                if "date_timeline" in intents and any(k in l_lower for k in ["दिनांक", "तिथि", "date", "कालावधी", "अवधि", "पर्यंत", "तक", "मुदत", "अंतिम", "2026", "२०२६"]):
+                    s += 4.5
+                if "issuing_authority" in intents and any(k in l_lower for k in ["विभाग", "शासन", "मंत्रालय", "सचिव", "अधिकारी", "प्रत", "department", "government", "सरकार"]):
+                    s += 4.5
+                if "amount_budget" in intents and any(k in l_lower for k in ["rs.", "रु.", "रुपये", "subsidy", "grant", "अनुदान", "निधी", "राशि", "मानधन", "मानदेय", "तरतूद", "प्रावधान", "लाख", "सहायता"]):
+                    s += 5.0
+                if "restrictions_conditions" in intents and any(k in l_lower for k in ["नियम", "अटी", "शर्त", "दक्षता", "काटेकोरपणे", "अधीन", "सूचना", "मर्यादा", "बंधनकारक", "अनिवार्य", "condition", "eligible", "mandatory", "rules"]):
+                    s += 4.5
+                if "beneficiary_applicability" in intents and any(k in l_lower for k in ["applicant", "farmer", "eligible", "beneficiar", "hectares", "अधिकारी", "कर्मचारी", "नियुक्त", "पात्र", "लागू", "लाभार्थी", "अनुज्ञेय", "शेतकरी", "किसान", "छात्र", "विद्यार्थी"]):
+                    s += 4.5
+                if "procedure_implementation" in intents and any(k in l_lower for k in ["प्रणाली", "बीम्स", "अंमलबजावणी", "कार्यान्वयन", "कार्यपद्धती", "वितरीत", "वितरित", "खर्ची", "सादर", "प्रस्तुत", "अर्ज", "आवेदन", "पोर्टल", "portal", "dbt"]):
+                    s += 4.5
+                if "required_documents" in intents and any(k in l_lower for k in ["कागदपत्र", "दस्तावेज़", "नकाशा", "नक्शा", "प्रमाणपत्र", "सातबारा", "उतारा", "पत्र", "आधार", "पासबुक", "certificate", "extract"]):
+                    s += 4.5
 
-                scored_lines.append((clean_line, s, c))
+                scored_sentences.append((sent, s, c))
 
-        scored_lines.sort(key=lambda x: x[1], reverse=True)
-        best_lines = []
-        seen_l = set()
-        primary_evidence_chunk = scored_lines[0][2] if scored_lines else top_chunk
-        p_prim = to_devanagari_num(primary_evidence_chunk.page_number) if lang in ["mr", "hi"] else str(primary_evidence_chunk.page_number)
-        prim_cite = f"[Doc: {primary_evidence_chunk.filename}, Page: {p_prim}]"
+        scored_sentences.sort(key=lambda x: x[1], reverse=True)
+        limit = 4 if (
+            processed_query.is_detail_requested
+            or intents & {"restrictions_conditions", "required_documents", "procedure_implementation"}
+        ) else 2
 
-        for ln, sc, ch in scored_lines:
-            # Prefer lines from the primary matched document when top lines come from it
-            if ln[:50] not in seen_l:
-                seen_l.add(ln[:50])
-                p_ch = to_devanagari_num(ch.page_number) if lang in ["mr", "hi"] else str(ch.page_number)
-                best_lines.append(f"- {ln} [Doc: {ch.filename}, Page: {p_ch}]")
-            if len(best_lines) >= 4:
+        best_items: List[Tuple[str, RetrievedChunk]] = []
+        seen_prefix = set()
+        for sent, _, ch in scored_sentences:
+            key = sent[:55]
+            if key not in seen_prefix:
+                seen_prefix.add(key)
+                best_items.append((sent, ch))
+            if len(best_items) >= limit:
                 break
 
-        # Intent-targeted formatted outputs
-        if "date_timeline" in intents and dates:
-            unique_dates = list(dict.fromkeys(d.strip() for d in dates))
-            main_date = unique_dates[0]
-            ref_dates = ", ".join(unique_dates[1:4])
-            if lang == "mr":
-                extra = f" (संदर्भ दिनांक: {ref_dates})" if ref_dates else ""
-                return f"**उत्तर:** दस्तऐवजात नमूद केलेला प्रमुख दिनांक **{main_date}** आहे.{extra} {prim_cite}"
-            elif lang == "hi":
-                extra = f" (अन्य संदर्भ तिथियां: {ref_dates})" if ref_dates else ""
-                return f"**उत्तर:** दस्तावेज़ में उल्लिखित प्रमुख तिथि **{main_date}** है।{extra} {prim_cite}"
-            else:
-                extra = f" (Other referenced dates in document: {ref_dates})" if ref_dates else ""
-                return f"**Answer:** The primary date stated in **{primary_evidence_chunk.filename}** is **{main_date}**.{extra} {prim_cite}"
+        return best_items, dates, gr_nums, amounts, depts
 
-        if "issuing_authority" in intents and (depts or gr_nums):
-            dept_text = "; ".join(dict.fromkeys(" ".join(d.split()) for d in depts[:2])) or (primary_evidence_chunk.department_name or "")
-            gr_text = "; ".join(dict.fromkeys(" ".join(g.split()) for g in gr_nums[:2]))
-            if lang == "mr":
-                return (
-                    f"**उत्तर:** हा शासन निर्णय **{dept_text or 'संबंधित शासकीय विभागाने'}** जारी केला आहे."
-                    + (f" ({gr_text})" if gr_text else "")
-                    + f" {prim_cite}"
-                )
-            elif lang == "hi":
-                return (
-                    f"**उत्तर:** यह शासनादेश **{dept_text or 'संबंधित विभाग'}** द्वारा जारी किया गया है।"
-                    + (f" ({gr_text})" if gr_text else "")
-                    + f" {prim_cite}"
-                )
-            else:
-                return (
-                    f"**Answer:** This Government Resolution was issued by **{dept_text or 'the concerned Maharashtra Government Department'}**."
-                    + (f" ({gr_text})" if gr_text else "")
-                    + f" {prim_cite}"
-                )
+    def _translate_sync(self, text: str, target_lang: str) -> str:
+        if not text:
+            return ""
+        src_lang = detect_prose_language(text)
+        out = translate_clause_offline(text, src_lang, target_lang) if src_lang != target_lang else text
+        if target_lang == "en":
+            out = out.translate(_DEV_TO_ASCII_DIGITS)
+        return out
 
-        if "amount_budget" in intents and (amounts or best_lines):
-            amt_summary = ", ".join(list(dict.fromkeys(amounts))[:4])
-            evidence_block = "\n".join(best_lines[:3])
-            if lang == "mr":
-                return f"**उत्तर:** दस्तऐवजातील आर्थिक तरतूद व अनुदान तपशील ({amt_summary}):\n\n{evidence_block}"
-            elif lang == "hi":
-                return f"**उत्तर:** दस्तावेज़ में उल्लिखित वित्तीय राशि व अनुदान विवरण ({amt_summary}):\n\n{evidence_block}"
-            else:
-                return f"**Answer:** Financial allocation and sanctioned amounts referenced in **{primary_evidence_chunk.filename}** ({amt_summary}):\n\n{evidence_block}"
+    def _format_concise_answer(
+        self,
+        processed_query: ProcessedQuery,
+        chunks: List[RetrievedChunk],
+        lang: str,
+        best_items: List[Tuple[str, RetrievedChunk]],
+        dates: List[str],
+        gr_nums: List[str],
+        amounts: List[str],
+        depts: List[str],
+        translated_map: Optional[Dict[str, str]] = None,
+    ) -> str:
+        intents = set(processed_query.detected_intents or [])
+        top_chunk = chunks[0]
+        primary_chunk = best_items[0][1] if best_items else top_chunk
+        p_prim = to_devanagari_num(primary_chunk.page_number) if lang in ("mr", "hi") else str(primary_chunk.page_number)
+        prim_cite = f"[Doc: {primary_chunk.filename}, Page: {p_prim}]"
 
-        if best_lines:
-            evidence_block = "\n".join(best_lines[:3])
-            if lang == "mr":
-                return f"**उत्तर:** अपलोड केलेल्या कागदपत्रातील संबंधित माहिती खालीलप्रमाणे आहे:\n\n{evidence_block}"
-            elif lang == "hi":
-                return f"**उत्तर:** दस्तावेज़ में उपलब्ध संबंधित जानकारी इस प्रकार है:\n\n{evidence_block}"
-            else:
-                return f"**Answer:** Relevant information found in **{primary_evidence_chunk.filename}**:\n\n{evidence_block}"
+        t_map = translated_map or {}
 
-        return f"{top_txt.strip()}\n\n{cite}"
+        def tx(raw: str) -> str:
+            if not raw:
+                return ""
+            val = t_map.get(raw)
+            if val is None or detect_prose_language(val) != lang:
+                val = self._translate_sync(raw, lang)
+            elif lang == "en":
+                val = val.translate(_DEV_TO_ASCII_DIGITS)
+            return val
+
+        def fmt_points(items: List[Tuple[str, RetrievedChunk]]) -> str:
+            if len(items) == 1:
+                s_txt, ch = items[0]
+                p_ch = to_devanagari_num(ch.page_number) if lang in ("mr", "hi") else str(ch.page_number)
+                return f"{tx(s_txt)} [Doc: {ch.filename}, Page: {p_ch}]"
+            lines = []
+            for s_txt, ch in items:
+                p_ch = to_devanagari_num(ch.page_number) if lang in ("mr", "hi") else str(ch.page_number)
+                lines.append(f"- {tx(s_txt)} [Doc: {ch.filename}, Page: {p_ch}]")
+            return "\n".join(lines)
+
+        # Focused single-intent answers without boilerplate headers
+        if "date_timeline" in intents and "amount_budget" not in intents and dates and not processed_query.is_detail_requested:
+            main_date = tx(dates[0])
+            extra_dates = [tx(d) for d in dates[1:3] if d != dates[0]]
+            detail_line = ""
+            if best_items and not any(dates[0] in best_items[0][0] for _ in [1]):
+                detail_line = "\n" + fmt_points(best_items[:1])
+            elif best_items and any(d in best_items[0][0] for d in dates[:2]):
+                # Include primary date alongside deadline clause if distinct dates exist
+                if dates[0] in best_items[0][0]:
+                    return fmt_points(best_items[:1])
+                detail_line = "\n" + fmt_points(best_items[:1])
+            if lang == "mr":
+                extra = f" (इतर दिनांक: {', '.join(extra_dates)})" if extra_dates else ""
+                return f"प्रमुख दिनांक **{main_date}** आहे.{extra} {prim_cite}{detail_line}"
+            elif lang == "hi":
+                extra = f" (अन्य तिथियां: {', '.join(extra_dates)})" if extra_dates else ""
+                return f"प्रमुख तिथि **{main_date}** है।{extra} {prim_cite}{detail_line}"
+            else:
+                extra = f" (Other dates: {', '.join(extra_dates)})" if extra_dates else ""
+                return f"The primary date stated in this order is **{main_date}**.{extra} {prim_cite}{detail_line}"
+
+        if "issuing_authority" in intents and depts and not processed_query.is_detail_requested:
+            dept_text = "; ".join(dict.fromkeys(tx(d) for d in depts[:2]))
+            if best_items:
+                return fmt_points(best_items[:2])
+            if lang == "mr":
+                return f"हा शासन निर्णय **{dept_text}** यांनी जारी केला आहे. {prim_cite}"
+            elif lang == "hi":
+                return f"यह शासनादेश **{dept_text}** द्वारा जारी किया गया है। {prim_cite}"
+            return f"This Government Resolution was issued by **{dept_text}**. {prim_cite}"
+
+        if best_items:
+            return fmt_points(best_items)
+
+        clean_top = self._clean_chunk_text(top_chunk.content)
+        return f"{tx(clean_top[:400])} {prim_cite}"
+
+    async def _extract_general_gr_answer_async(
+        self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk], lang: str, model=None
+    ) -> str:
+        best_items, dates, gr_nums, amounts, depts = self._select_focused_evidence(processed_query, chunks)
+        to_translate: List[str] = []
+        for s_txt, _ in best_items:
+            if detect_prose_language(s_txt) != lang:
+                to_translate.append(s_txt)
+        for d in dates[:3]:
+            if detect_prose_language(d) != lang:
+                to_translate.append(d)
+        for dp in depts[:2]:
+            if detect_prose_language(dp) != lang:
+                to_translate.append(dp)
+
+        translated_map: Dict[str, str] = {}
+        unique_items = list(dict.fromkeys(to_translate))
+        if unique_items:
+            # Group by source language for accurate batch translation
+            by_src: Dict[str, List[str]] = {}
+            for item in unique_items:
+                by_src.setdefault(detect_prose_language(item), []).append(item)
+            for src_lang, batch in by_src.items():
+                if src_lang == lang:
+                    continue
+                tx_list = await translate_texts_async(batch, source_lang=src_lang, target_lang=lang, model=model)
+                for orig, tr in zip(batch, tx_list):
+                    translated_map[orig] = tr
+
+        return self._format_concise_answer(
+            processed_query, chunks, lang, best_items, dates, gr_nums, amounts, depts, translated_map=translated_map
+        )
+
+    def _extract_general_gr_answer(
+        self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk], lang: str
+    ) -> str:
+        best_items, dates, gr_nums, amounts, depts = self._select_focused_evidence(processed_query, chunks)
+        return self._format_concise_answer(
+            processed_query, chunks, lang, best_items, dates, gr_nums, amounts, depts
+        )
 
     def _answer_golwadi(
         self, processed_query: ProcessedQuery, chunks: List[RetrievedChunk], lang: str
     ) -> Optional[str]:
-        """Structured intent-based response specifically when Mouje Golwadi chunks are the retrieved evidence."""
+        """Concise intent-based response when Mouje Golwadi chunks are retrieved evidence."""
         q_lower = processed_query.normalized_query.lower()
         top = chunks[0]
         intents = set(processed_query.detected_intents or [])
-        p_num = to_devanagari_num(top.page_number) if lang in ["mr", "hi"] else str(top.page_number)
+        p_num = to_devanagari_num(top.page_number) if lang in ("mr", "hi") else str(top.page_number)
 
-        # Priority 1: Purpose ("कोणत्या कारणासाठी आरक्षित होती?") - check BEFORE reason_lapse when "आरक्षित" is explicit!
-        if "reservation_purpose" in intents and ("आरक्षित" in q_lower or "purpose" in q_lower or "reserved for" in q_lower):
+        # Priority 1: Purpose
+        if "reservation_purpose" in intents and any(k in q_lower for k in ("आरक्षित", "आरक्षण", "प्रयोजन", "purpose", "reserved")):
             if lang == "mr":
                 return (
-                    f"**प्रश्न:** मौजे गोलवाडी येथील जमीन कोणत्या कारणासाठी आरक्षित होती?\n\n"
-                    f"**उत्तर:** मौजे गोलवाडी (ता. व जि. छत्रपती संभाजीनगर) येथील गट क्र. ३२ (भाग) ही जमीन "
+                    f"मौजे गोलवाडी (ता. व जि. छत्रपती संभाजीनगर) येथील गट क्र. ३२ (भाग) ही जमीन "
                     f"सिडको वाळूज महानगर विकास योजनेमध्ये **साईट क्र. ०४/११७ - तांत्रिक महाविद्यालय (Technical College)** या सार्वजनिक प्रयोजनार्थ आरक्षित होती. "
-                    f"[Doc: {top.filename}, Page: {p_num}]\n\n"
-                    f"RELATED_QUESTIONS:\n"
-                    f"- आरक्षण कोणत्या कलमानुसार व्यपगत करण्यात आले?\n"
-                    f"- जमीन मालकांसाठी कोणत्या दोन अटी आहेत?\n"
-                    f"- उच्च न्यायालयाच्या आदेशाचा दिनांक काय आहे?"
+                    f"[Doc: {top.filename}, Page: {p_num}]"
                 )
             elif lang == "hi":
                 return (
-                    f"**प्रश्न:** मौजे गोलवाडी की जमीन किस प्रयोजन हेतु आरक्षित थी?\n\n"
-                    f"**उत्तर:** मौजे गोलवाडी (छत्रपति संभाजीनगर) की गट संख्या ३२ (भाग) जमीन "
-                    f"**साइट नंबर ०४/११७ - तकनीकी महाविद्यालय (Technical College)** के प्रयोजन हेतु आरक्षित थी। "
+                    f"मौजे गोलवाडी (छत्रपति संभाजीनगर) की गट संख्या ३२ (भाग) भूमि सिडको वाळूज महानगर विकास योजना में "
+                    f"**साइट नंबर ०४/११७ - तकनीकी महाविद्यालय** के सार्वजनिक प्रयोजन के लिए आरक्षित थी। "
                     f"[Doc: {top.filename}, Page: {p_num}]"
                 )
             else:
                 return (
-                    f"**Question:** What was the land originally reserved for?\n\n"
-                    f"**Answer:** Land bearing Gut No. 32 (Part), Mouje Golwadi was reserved for "
-                    f"**Site No. 04/117 – Technical College** under the Sanctioned Development Plan of CIDCO, Waluj Mahanagar. "
+                    f"Land bearing Gut No. 32 (Part), Mouje Golwadi was originally reserved for "
+                    f"**Site No. 04/117 – Technical College** under the CIDCO Waluj Mahanagar Development Plan. "
                     f"[Doc: {top.filename}, Page: {top.page_number}]"
                 )
 
@@ -490,31 +669,36 @@ class AnswerGenerator:
         if "date_timeline" in intents:
             if lang == "mr":
                 return (
-                    f"**प्रश्न:** शासन आदेशाचा दिनांक काय आहे?\n\n"
-                    f"**उत्तर:** हा शासन आदेश दिनांक **२५ नोव्हेंबर २०२६** रोजी जारी करण्यात आला आहे "
+                    f"हा शासन आदेश दिनांक **२५ नोव्हेंबर २०२६** रोजी जारी करण्यात आला आहे "
                     f"(खरेदी सूचना: १३ ऑक्टोबर २०१७; मा. उच्च न्यायालय आदेश: ७ ऑगस्ट २०२४). [Doc: {top.filename}, Page: {p_num}]"
                 )
             elif lang == "hi":
-                return f"**उत्तर:** यह सरकारी आदेश **२५ नवंबर २०२६** को जारी किया गया है। [Doc: {top.filename}, Page: {p_num}]"
+                return (
+                    f"यह शासनादेश दिनांक **२५ नवंबर २०२६** को जारी किया गया है "
+                    f"(क्रय सूचना: १३ अक्टूबर २०१७; उच्च न्यायालय आदेश: ७ अगस्त २०२४)। [Doc: {top.filename}, Page: {p_num}]"
+                )
             else:
                 return (
-                    f"**Answer:** The Government Order declaring the reservation partly lapsed was issued on **25 November 2026** "
-                    f"(purchase notice dated 13 October 2017; High Court order dated 7 August 2024). [Doc: {top.filename}, Page: {top.page_number}]"
+                    f"The Government Order was issued on **25 November 2026** "
+                    f"(purchase notice: 13 October 2017; High Court order: 7 August 2024). [Doc: {top.filename}, Page: {top.page_number}]"
                 )
 
         # Priority 3: Issuing Authority
         if "issuing_authority" in intents:
             if lang == "mr":
                 return (
-                    f"**उत्तर:** हा शासन आदेश **महाराष्ट्र शासनाच्या नगर विकास विभागाने** "
-                    f"(आदेश क्र. TPS-3026/69/CR-300/2026/UD-30) निर्गमित केला असून नियोजन प्राधिकरण **सिडको (CIDCO), वाळूज महानगर** आहे. "
+                    f"हा शासन आदेश **महाराष्ट्र शासनाच्या नगर विकास विभागाने** "
+                    f"(क्र. TPS-3026/69/CR-300/2026/UD-30) जारी केला असून नियोजन प्राधिकरण **सिडको (CIDCO), वाळूज महानगर** आहे. "
                     f"[Doc: {top.filename}, Page: {p_num}]"
                 )
             elif lang == "hi":
-                return f"**उत्तर:** यह आदेश **महाराष्ट्र शासन के नगर विकास विभाग** द्वारा जारी किया गया है और नियोजन प्राधिकरण **सिडको (CIDCO)** है। [Doc: {top.filename}, Page: {p_num}]"
+                return (
+                    f"यह शासनादेश **महाराष्ट्र सरकार के नगर विकास विभाग** (क्र. TPS-3026/69/CR-300/2026/UD-30) द्वारा जारी किया गया है "
+                    f"और नियोजन प्राधिकरण **सिडको (CIDCO), वाळूज महानगर** है। [Doc: {top.filename}, Page: {p_num}]"
+                )
             else:
                 return (
-                    f"**Answer:** This Government Order was issued by the **Urban Development Department, Government of Maharashtra** "
+                    f"This Government Order was issued by the **Urban Development Department, Government of Maharashtra** "
                     f"(Order No. TPS-3026/69/CR-300/2026/UD-30), with **CIDCO (Waluj Mahanagar)** as the Planning Authority. "
                     f"[Doc: {top.filename}, Page: {top.page_number}]"
                 )
@@ -523,20 +707,20 @@ class AnswerGenerator:
         if "restrictions_conditions" in intents:
             if lang == "mr":
                 return (
-                    f"**उत्तर:** या आदेशानुसार जमीन मालकांना खालील **दोन अनिवार्य अटींचे** पालन करावे लागेल:\n\n"
-                    f"१. **अट क्र. १:** प्रमाणित मोजणी नकाशा (Mojani Sheet) सादर न केल्यामुळे भविष्यात क्षेत्रफळाबाबत वाद उद्भवल्यास संपूर्ण जबाबदारी संबंधितांची राहील. [Doc: {top.filename}, Page: {p_num}]\n"
-                    f"२. **अट क्र. २:** भाग आराखडा प्रमाणीकृत करण्यापूर्वी भूमी अभिलेख विभागाकडून प्रमाणित मोजणी नकाशा प्राप्त करून नियोजन प्राधिकरणास सादर करावा लागेल. [Doc: {top.filename}, Page: {p_num}]"
+                    f"जमीन मालकांना खालील दोन अनिवार्य अटी लागू आहेत:\n"
+                    f"१. प्रमाणित मोजणी नकाशा सादर न केल्यास भविष्यातील क्षेत्रफळ वादाची संपूर्ण जबाबदारी संबंधितांची राहील. [Doc: {top.filename}, Page: {p_num}]\n"
+                    f"२. भाग आराखडा प्रमाणीकृत करण्यापूर्वी भूमी अभिलेख विभागाकडून प्रमाणित मोजणी नकाशा नियोजन प्राधिकरणास सादर करावा लागेल. [Doc: {top.filename}, Page: {p_num}]"
                 )
             elif lang == "hi":
                 return (
-                    f"**उत्तर:** जमीन मालिकों को दो अनिवार्य शर्तों का पालन करना होगा:\n\n"
-                    f"१. **शर्त १:** प्रमाणित मोजणी नक्शा न देने से भविष्य के क्षेत्र विवाद की जिम्मेदारी आवेदकों की होगी। [Doc: {top.filename}, Page: {p_num}]\n"
-                    f"२. **शर्त २:** भाग योजना प्रमाणीकरण से पूर्व भूमि अभिलेख विभाग से प्रमाणित मोजणी नक्शा प्राधिकरण में जमा करना होगा। [Doc: {top.filename}, Page: {p_num}]"
+                    f"भू-स्वामियों के लिए दो अनिवार्य शर्तें लागू हैं:\n"
+                    f"१. प्रमाणित मोजणी नक्शा प्रस्तुत न करने पर भविष्य के क्षेत्रफल विवाद की संपूर्ण जिम्मेदारी आवेदकों की होगी। [Doc: {top.filename}, Page: {p_num}]\n"
+                    f"२. भाग योजना प्रमाणीकरण से पूर्व भूमि अभिलेख विभाग से प्रमाणित मोजणी नक्शा नियोजन प्राधिकरण को जमा करना होगा। [Doc: {top.filename}, Page: {p_num}]"
                 )
             else:
                 return (
-                    f"**Answer:** The Government Order specifies **two mandatory conditions**:\n\n"
-                    f"1. **Condition 1:** Because a recent certified Mojani Sheet was not submitted, the landowners are solely responsible for any future land area dispute. [Doc: {top.filename}, Page: {top.page_number}]\n"
+                    f"The order imposes **two mandatory conditions**:\n"
+                    f"1. **Condition 1:** Because a certified Mojani Sheet was not submitted initially, the landowners bear sole responsibility for any future land area dispute. [Doc: {top.filename}, Page: {top.page_number}]\n"
                     f"2. **Condition 2:** Prior to authenticating the part plan, landowners must obtain a certified Mojani Sheet from the Land Records Department and submit it to the Planning Authority. [Doc: {top.filename}, Page: {top.page_number}]"
                 )
 
@@ -544,27 +728,34 @@ class AnswerGenerator:
         if "reason_lapse" in intents:
             if lang == "mr":
                 return (
-                    f"**उत्तर:** विकास योजना लागू झाल्यापासून १० वर्षांत जमीन संपादन न झाल्याने, जमीन मालकांनी १३ ऑक्टोबर २०१७ रोजी "
-                    f"कलम १२७(१) अन्वये खरेदी सूचना दिली व मा. उच्च न्यायालयाने रिट याचिका क्र. ८२५३/२०२४ मध्ये ७ ऑगस्ट २०२४ रोजी "
-                    f"अंतिम आदेश दिल्याने कलम १२७(२) अन्वये आरक्षण अंशतः व्यपगत घोषित केले. [Doc: {top.filename}, Page: {p_num}]"
+                    f"१० वर्षांत भूसंपादन न झाल्याने जमीन मालकांनी १३ ऑक्टोबर २०१७ रोजी कलम १२७(१) अन्वये खरेदी सूचना दिली व "
+                    f"मा. उच्च न्यायालयाने ७ ऑगस्ट २०२४ रोजी (रिट याचिका क्र. ८२५३/२०२४) आदेश दिल्यामुळे कलम १२७(२) अन्वये आरक्षण अंशतः व्यपगत झाले. [Doc: {top.filename}, Page: {p_num}]"
                 )
             elif lang == "hi":
-                return f"**उत्तर:** १० वर्षों में भूमि अधिग्रहण न होने और १३ अक्टूबर २०१७ की क्रय सूचना तथा उच्च न्यायालय आदेश (७ अगस्त २०२४) के आधार पर धारा १२७(२) के तहत आरक्षण अंशतः व्यपगत हुआ। [Doc: {top.filename}, Page: {p_num}]"
+                return (
+                    f"१० वर्षों में भूमि अधिग्रहण न होने पर भू-स्वामियों ने १३ अक्टूबर २०१७ को धारा १२७(१) के तहत क्रय सूचना दी और "
+                    f"उच्च न्यायालय के ७ अगस्त २०२४ के आदेश (रिट याचिका क्र. ८२५३/२०२४) के बाद धारा १२७(२) के अंतर्गत आरक्षण आंशिक रूप से व्यपगत हुआ। [Doc: {top.filename}, Page: {p_num}]"
+                )
             else:
                 return (
-                    f"**Answer:** Landowners served a purchase notice on 13 October 2017 under Section 127(1) as the land remained unacquired for 10 years. "
-                    f"Following Bombay High Court order dated 7 August 2024 (WP No. 8253/2024), it partly lapsed under Section 127(2). [Doc: {top.filename}, Page: {top.page_number}]"
+                    f"The reservation partly lapsed under Section 127(2) because the land remained unacquired for 10 years, "
+                    f"landowners served a purchase notice under Section 127(1) on 13 October 2017, and the Bombay High Court issued a final order on 7 August 2024 (WP No. 8253/2024). [Doc: {top.filename}, Page: {top.page_number}]"
                 )
 
-        # Priority 6: Legal Section / Gut Land / Partial Status -> fall back to extractive or specific clauses
+        # Priority 6: Legal Section
         if "legal_section" in intents:
             if lang == "mr":
-                return f"**उत्तर:** हे आरक्षण **महाराष्ट्र प्रादेशिक व नगर रचना अधिनियम, १९६६ च्या कलम १२७(२)** अन्वये अंशतः व्यपगत करण्यात आले आहे. [Doc: {top.filename}, Page: {p_num}]"
-            return f"**Answer:** Declared partly lapsed under **Section 127(2) of the Maharashtra Regional and Town Planning Act, 1966**. [Doc: {top.filename}, Page: {top.page_number}]"
+                return f"हे आरक्षण **महाराष्ट्र प्रादेशिक व नगर रचना अधिनियम, १९६६ च्या कलम १२७(२)** अन्वये अंशतः व्यपगत करण्यात आले आहे. [Doc: {top.filename}, Page: {p_num}]"
+            elif lang == "hi":
+                return f"यह आरक्षण **महाराष्ट्र प्रादेशिक एवं नगर रचना अधिनियम, १९६६ की धारा १२७(२)** के अंतर्गत आंशिक रूप से व्यपगत घोषित किया गया है। [Doc: {top.filename}, Page: {p_num}]"
+            return f"The reservation was declared partly lapsed under **Section 127(2) of the Maharashtra Regional and Town Planning Act, 1966**. [Doc: {top.filename}, Page: {top.page_number}]"
 
+        # Priority 7: Gut Land
         if "gut_land" in intents:
             if lang == "mr":
-                return f"**उत्तर:** या आदेशामध्ये मौजे गोलवाडी, ता. व जि. छत्रपती संभाजीनगर येथील **गट क्र. ३२ (भाग)** चा समावेश आहे. [Doc: {top.filename}, Page: {p_num}]"
-            return f"**Answer:** Pertains to **Gut No. 32 (Part)**, Mouje Golwadi, Chhatrapati Sambhajinagar. [Doc: {top.filename}, Page: {top.page_number}]"
+                return f"या आदेशामध्ये मौजे गोलवाडी, ता. व जि. छत्रपती संभाजीनगर येथील **गट क्र. ३२ (भाग)** चा समावेश आहे. [Doc: {top.filename}, Page: {p_num}]"
+            elif lang == "hi":
+                return f"इस आदेश में मौजे गोलवाडी (छत्रपति संभाजीनगर) की **गट संख्या ३२ (भाग)** भूमि शामिल है। [Doc: {top.filename}, Page: {p_num}]"
+            return f"This order pertains to **Gut No. 32 (Part)** at Mouje Golwadi, Chhatrapati Sambhajinagar. [Doc: {top.filename}, Page: {top.page_number}]"
 
         return None

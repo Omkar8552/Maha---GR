@@ -48,7 +48,16 @@ class User(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     username = Column(String(120), unique=True, nullable=False)
     email = Column(String(255), unique=True, nullable=True)
+    phone_number = Column(String(32), unique=True, nullable=True)
     full_name = Column(String(255), default="Demo User")
+    password_hash = Column(String(255), nullable=True)
+    auth_provider = Column(String(32), default="local")  # local, google, hybrid
+    google_sub = Column(String(255), unique=True, nullable=True)
+    avatar_url = Column(String(500), nullable=True)
+    is_email_verified = Column(Boolean, default=False)
+    is_phone_verified = Column(Boolean, default=False)
+    is_active = Column(Boolean, default=True)
+    last_login_at = Column(DateTime, nullable=True)
     role = Column(String(50), default="citizen")
     preferences_json = Column(Text, default='{"language": "mr", "theme": "light"}')
     created_at = Column(DateTime, server_default=func.now())
@@ -63,9 +72,86 @@ class User(Base):
             "id": self.id,
             "username": self.username,
             "email": self.email,
+            "phone_number": self.phone_number,
             "full_name": self.full_name,
+            "auth_provider": self.auth_provider or "local",
+            "avatar_url": self.avatar_url,
+            "is_email_verified": bool(self.is_email_verified),
+            "is_phone_verified": bool(self.is_phone_verified),
             "role": self.role,
             "preferences": prefs,
+            "last_login_at": self.last_login_at.isoformat() if self.last_login_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class OTPVerification(Base):
+    __tablename__ = "otp_verifications"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True)
+    destination = Column(String(255), nullable=False, index=True)
+    channel = Column(String(16), nullable=False)  # email, sms
+    purpose = Column(String(32), default="login")  # login, reset, verify
+    otp_hash = Column(String(128), nullable=False)
+    salt = Column(String(64), nullable=False)
+    attempts = Column(Integer, default=0)
+    max_attempts = Column(Integer, default=5)
+    is_used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(128), unique=True, nullable=False)
+    is_used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    session_id = Column(String(64), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    ip_address = Column(String(64), nullable=True)
+    user_agent = Column(String(500), nullable=True)
+    is_revoked = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    last_seen_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class SavedSummary(Base):
+    __tablename__ = "saved_summaries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    summary_id = Column(String(64), unique=True, nullable=False, default=_generate_uuid)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False)
+    doc_id_snapshot = Column(String(64), nullable=False)
+    title_snapshot = Column(String(500), nullable=True)
+    language = Column(String(10), nullable=False, default="mr")
+    summary_type = Column(String(32), nullable=False, default="detailed")
+    summary_markdown = Column(Text, nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "summary_id": self.summary_id,
+            "user_id": self.user_id,
+            "document_id": self.document_id,
+            "doc_id": self.doc_id_snapshot,
+            "title": self.title_snapshot,
+            "language": self.language,
+            "summary_type": self.summary_type,
+            "summary_markdown": self.summary_markdown,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -99,6 +185,7 @@ class Document(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     doc_id = Column(String(64), unique=True, nullable=False, default=_generate_uuid)  # Permanent ID: DOC-10001
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     gr_number = Column(String(255), nullable=True)
     title = Column(String(500), nullable=True)
     title_mr = Column(String(500), nullable=True)
@@ -118,6 +205,7 @@ class Document(Base):
     total_chunks = Column(Integer, default=0)
     description = Column(Text, nullable=True)
     language = Column(String(50), default="mr")
+    source_url = Column(String(1000), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -131,6 +219,7 @@ class Document(Base):
         return {
             "id": self.id,
             "doc_id": self.doc_id,
+            "user_id": self.user_id,
             "gr_number": self.gr_number,
             "title": self.title,
             "title_mr": self.title_mr,
@@ -148,6 +237,7 @@ class Document(Base):
             "total_chunks": self.total_chunks,
             "description": self.description,
             "language": self.language,
+            "source_url": self.source_url,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

@@ -14,9 +14,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_user
 from app.core.security import check_rate_limit, get_client_ip, sanitize_text_input
 from app.database import crud
 from app.database.engine import get_session
+from app.database.models import User
 from app.rag.pipeline import RAGPipeline
 
 logger = logging.getLogger("gr_sarthi.api.chat")
@@ -52,6 +54,7 @@ async def _resolve_chat_doc_context(
     session: AsyncSession,
     conv_db_id: int,
     req: ChatRequest,
+    user_id: Optional[int] = None,
 ) -> tuple[Optional[str], List[str], str]:
     """
     Resolve priority document ID, explicit document_ids list, and search_scope,
@@ -65,29 +68,38 @@ async def _resolve_chat_doc_context(
     if attached_id and attached_id not in selected_ids:
         selected_ids.insert(0, attached_id)
 
-    # Link explicitly attached or selected documents to the conversation permanently
+    # Link explicitly attached or selected documents owned by this user to the conversation permanently
+    valid_selected_ids: List[str] = []
+    valid_attached_id: Optional[str] = None
     for did in selected_ids:
-        doc = await crud.get_document_by_id(session, did)
+        doc = await crud.get_document_by_id(session, did, user_id=user_id)
         if doc:
+            valid_selected_ids.append(did)
+            if did == attached_id:
+                valid_attached_id = attached_id
             src_type = "attached" if did == attached_id else "selected"
             await crud.associate_document_with_conversation(session, conv_db_id, doc, source_type=src_type)
 
     # Priority boost: attached doc > first selected doc > most recent conversation doc
-    priority_id = attached_id or (selected_ids[0] if selected_ids else None)
+    priority_id = valid_attached_id or (valid_selected_ids[0] if valid_selected_ids else None)
     if not priority_id:
         conv_docs = await crud.get_conversation_document_ids(session, conv_db_id)
         if conv_docs:
             priority_id = conv_docs[0]
 
     scope = req.search_scope or "all"
-    if attached_id and scope == "all":
-        # When user explicitly attaches a file to this message, boost it strongly in global retrieval
+    if valid_attached_id and scope == "all":
         pass
 
-    return priority_id, selected_ids, scope
+    return priority_id, valid_selected_ids, scope
 
 
-async def _link_cited_documents(session: AsyncSession, conv_db_id: int, citations_data: List[dict]) -> None:
+async def _link_cited_documents(
+    session: AsyncSession,
+    conv_db_id: int,
+    citations_data: List[dict],
+    user_id: Optional[int] = None,
+) -> None:
     """Persist permanent references for any documents cited in an assistant response."""
     seen = set()
     for c in citations_data:
@@ -95,7 +107,7 @@ async def _link_cited_documents(session: AsyncSession, conv_db_id: int, citation
         if not did or did in seen:
             continue
         seen.add(did)
-        doc = await crud.get_document_by_id(session, str(did))
+        doc = await crud.get_document_by_id(session, str(did), user_id=user_id)
         if doc:
             await crud.associate_document_with_conversation(session, conv_db_id, doc, source_type="cited")
 
@@ -104,22 +116,24 @@ async def _link_cited_documents(session: AsyncSession, conv_db_id: int, citation
 async def chat_endpoint(
     req: ChatRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """Non-streaming conversational endpoint with permanent document references."""
+    """Non-streaming conversational endpoint with per-user isolation and permanent document references."""
     check_rate_limit(get_client_ip(request))
     query = sanitize_text_input(req.query)
 
     conv = None
     history_list = []
     if req.conversation_id:
-        conv = await crud.get_conversation(session, req.conversation_id)
+        conv = await crud.get_conversation(session, req.conversation_id, user_id=current_user.id)
         if conv and conv.messages:
             history_list = [{"role": m.role, "content": m.content} for m in conv.messages]
 
     if not conv:
         conv = await crud.create_conversation(
             session,
+            user_id=current_user.id,
             language=req.language or "mr",
             title=query[:60],
         )
@@ -134,7 +148,9 @@ async def chat_endpoint(
         language=req.language,
     )
 
-    priority_id, selected_ids, scope = await _resolve_chat_doc_context(session, conv.id, req)
+    priority_id, selected_ids, scope = await _resolve_chat_doc_context(
+        session, conv.id, req, user_id=current_user.id
+    )
 
     pipeline = RAGPipeline()
     result = await pipeline.execute_query(
@@ -145,6 +161,7 @@ async def chat_endpoint(
         priority_document_id=priority_id,
         document_ids=selected_ids if scope == "selected" else None,
         search_scope=scope,
+        user_id=current_user.id,
     )
 
     elapsed = round(time.time() - start_time, 2)
@@ -163,7 +180,7 @@ async def chat_endpoint(
     ]
 
     if citations_data and not result.is_unavailable:
-        await _link_cited_documents(session, conv.id, citations_data)
+        await _link_cited_documents(session, conv.id, citations_data, user_id=current_user.id)
 
     await crud.add_message(
         session=session,
@@ -175,9 +192,10 @@ async def chat_endpoint(
         language=result.language,
         response_time=elapsed,
     )
+    conv.language = result.language
     await session.commit()
 
-    refreshed_conv = await crud.get_conversation(session, conv.conversation_id)
+    refreshed_conv = await crud.get_conversation(session, conv.conversation_id, user_id=current_user.id)
     assoc_docs = [ad.to_dict() for ad in refreshed_conv.associated_documents] if refreshed_conv else []
 
     return ChatResponse(
@@ -195,22 +213,24 @@ async def chat_endpoint(
 async def chat_stream_endpoint(
     req: ChatRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """SSE streaming endpoint with persistent conversation-document associations."""
+    """SSE streaming endpoint with per-user isolation and persistent conversation-document associations."""
     check_rate_limit(get_client_ip(request))
     query = sanitize_text_input(req.query)
 
     conv = None
     history_list = []
     if req.conversation_id:
-        conv = await crud.get_conversation(session, req.conversation_id)
+        conv = await crud.get_conversation(session, req.conversation_id, user_id=current_user.id)
         if conv and conv.messages:
             history_list = [{"role": m.role, "content": m.content} for m in conv.messages]
 
     if not conv:
         conv = await crud.create_conversation(
             session,
+            user_id=current_user.id,
             language=req.language or "mr",
             title=query[:60],
         )
@@ -223,17 +243,21 @@ async def chat_stream_endpoint(
         language=req.language,
     )
 
-    priority_id, selected_ids, scope = await _resolve_chat_doc_context(session, conv.id, req)
+    priority_id, selected_ids, scope = await _resolve_chat_doc_context(
+        session, conv.id, req, user_id=current_user.id
+    )
     await session.commit()
 
     conv_id = conv.conversation_id
     db_conv_id = conv.id
+    user_id = current_user.id
 
     async def sse_event_generator():
         pipeline = RAGPipeline()
         full_text = ""
         citations_data = []
         related_q = []
+        resolved_lang = req.language or "en"
         start_t = time.time()
 
         try:
@@ -245,9 +269,11 @@ async def chat_stream_endpoint(
                 priority_document_id=priority_id,
                 document_ids=selected_ids if scope == "selected" else None,
                 search_scope=scope,
+                user_id=user_id,
             ):
                 if event["type"] == "metadata":
                     event["conversation_id"] = conv_id
+                    resolved_lang = event.get("detected_language") or resolved_lang
                     citations_data = event.get("citations", [])
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 elif event["type"] == "token":
@@ -256,9 +282,11 @@ async def chat_stream_endpoint(
                 elif event["type"] == "done":
                     related_q = event.get("related_questions", [])
                     if citations_data:
-                        await _link_cited_documents(session, db_conv_id, citations_data)
+                        await _link_cited_documents(session, db_conv_id, citations_data, user_id=user_id)
                         await session.flush()
-                    refreshed = await crud.get_conversation(session, conv_id)
+                    refreshed = await crud.get_conversation(session, conv_id, user_id=user_id)
+                    if refreshed:
+                        refreshed.language = resolved_lang
                     event["associated_documents"] = (
                         [ad.to_dict() for ad in refreshed.associated_documents] if refreshed else []
                     )
@@ -272,7 +300,7 @@ async def chat_stream_endpoint(
                 content=full_text,
                 sources=citations_data,
                 related_questions=related_q,
-                language=req.language,
+                language=resolved_lang,
                 response_time=elapsed,
             )
             await session.commit()
@@ -302,11 +330,12 @@ async def get_dynamic_suggestions(
     conversation_id: Optional[str] = None,
     doc_id: Optional[str] = None,
     language: str = Query("mr", pattern="^(mr|hi|en)$"),
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """Return dynamic suggested questions derived from indexed documents and active conversation."""
+    """Return dynamic suggested questions derived from user's indexed documents and active conversation."""
     if conversation_id:
-        conv = await crud.get_conversation(session, conversation_id)
+        conv = await crud.get_conversation(session, conversation_id, user_id=current_user.id)
         if conv and conv.messages:
             last_msg = conv.messages[-1]
             if last_msg.related_questions_json:
@@ -317,7 +346,7 @@ async def get_dynamic_suggestions(
                 except Exception:
                     pass
 
-    docs, _ = await crud.list_documents(session, status="indexed", limit=10)
+    docs, _ = await crud.list_documents(session, status="indexed", limit=10, user_id=current_user.id)
     if not docs:
         return {"suggestions": [], "source": "empty"}
 
@@ -358,18 +387,20 @@ async def get_dynamic_suggestions(
 async def list_conversations(
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    convs = await crud.list_conversations(session, limit=limit, offset=offset)
+    convs = await crud.list_conversations(session, user_id=current_user.id, limit=limit, offset=offset)
     return [c.to_dict(include_messages=False) for c in convs]
 
 
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(
     conversation_id: str,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    conv = await crud.get_conversation(session, conversation_id)
+    conv = await crud.get_conversation(session, conversation_id, user_id=current_user.id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conv.to_dict(include_messages=True)
@@ -379,9 +410,12 @@ async def get_conversation(
 async def rename_conversation(
     conversation_id: str,
     req: RenameConversationRequest,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    conv = await crud.update_conversation(session, conversation_id, title=req.title.strip())
+    conv = await crud.update_conversation(
+        session, conversation_id, title=req.title.strip(), user_id=current_user.id
+    )
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     await session.commit()
@@ -391,9 +425,11 @@ async def rename_conversation(
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    success = await crud.delete_conversation(session, conversation_id)
+    success = await crud.delete_conversation(session, conversation_id, user_id=current_user.id)
     if not success:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    await session.commit()
     return {"status": "deleted", "conversation_id": conversation_id}

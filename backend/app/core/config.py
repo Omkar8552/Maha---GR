@@ -107,6 +107,45 @@ class Settings:
         # --- Rate Limiting ---
         self.rate_limit_rpm: int = int(os.getenv("RATE_LIMIT_RPM", "60"))
 
+        # --- Authentication & Sessions ---
+        self.app_env: str = os.getenv("APP_ENV", "development").lower()
+        self.jwt_secret_key: str = os.getenv(
+            "JWT_SECRET_KEY", "gr-sarthi-dev-secret-change-in-production-9f4c2a"
+        )
+        self.jwt_algorithm: str = "HS256"
+        self.jwt_access_expiry_minutes: int = int(os.getenv("JWT_ACCESS_EXPIRY_MINUTES", "1440"))
+        self.jwt_remember_expiry_minutes: int = int(os.getenv("JWT_REMEMBER_EXPIRY_MINUTES", "10080"))
+        self.cookie_secure: bool = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+
+        # --- OTP & Password Reset ---
+        self.otp_expiry_minutes: int = int(os.getenv("OTP_EXPIRY_MINUTES", "5"))
+        self.otp_max_attempts: int = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
+        self.otp_resend_cooldown_seconds: int = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "60"))
+        self.password_reset_expiry_minutes: int = int(os.getenv("PASSWORD_RESET_EXPIRY_MINUTES", "15"))
+
+        # --- Email SMTP ---
+        self.smtp_host: str = os.getenv("SMTP_HOST", "")
+        self.smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
+        self.smtp_user: str = os.getenv("SMTP_USER", "")
+        self.smtp_password: str = os.getenv("SMTP_PASSWORD", "")
+        self.smtp_from_email: str = os.getenv("SMTP_FROM_EMAIL", "") or self.smtp_user
+        self.smtp_from_name: str = os.getenv("SMTP_FROM_NAME", "GR Sarthi (MahaGR)")
+        self.smtp_use_tls: bool = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
+
+        # --- SMS (Twilio) ---
+        self.sms_provider: str = os.getenv("SMS_PROVIDER", "twilio").lower()
+        self.twilio_account_sid: str = os.getenv("TWILIO_ACCOUNT_SID", "")
+        self.twilio_auth_token: str = os.getenv("TWILIO_AUTH_TOKEN", "")
+        self.twilio_from_number: str = os.getenv("TWILIO_FROM_NUMBER", "")
+
+        # --- Google OAuth 2.0 / OIDC ---
+        self.google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "")
+        self.google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
+        self.google_redirect_uri: str = os.getenv(
+            "GOOGLE_REDIRECT_URI",
+            f"http://localhost:{self.backend_port}/api/auth/google/callback",
+        )
+
     @property
     def cors_origin_list(self) -> List[str]:
         try:

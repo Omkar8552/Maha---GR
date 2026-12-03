@@ -1,20 +1,23 @@
 """
 GR Sarthi – End-to-End Acceptance Test Suite (Tests A through G).
 
-Tests real PDF upload, permanent DOC-XXXXX IDs, FAISS persistence,
+Tests authenticated per-user PDF upload, permanent DOC-XXXXX IDs, FAISS persistence,
 semantic retrieval across newly uploaded PDFs, cross-conversation document reuse,
 conversation history + document reference restoration, strict anti-hallucination,
 and clean document deletion.
 """
 
 import io
+import uuid
 import fitz
 import pytest
 from httpx import AsyncClient, ASGITransport
+from sqlalchemy import delete
 
 from app.main import app
 from app.core.dependencies import initialize_services
-from app.database.engine import init_db
+from app.database.engine import async_session_factory, init_db
+from app.database.models import User, UserSession
 from app.rag.generator import UNAVAILABLE_MESSAGES
 
 
@@ -46,12 +49,33 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
     await initialize_services()
 
     transport = ASGITransport(app=app)
+    unique = uuid.uuid4().hex[:8]
+    email = f"e2e_user_{unique}@example.com"
+    phone = f"97{int(unique, 16) % 100000000:08d}"
+    user_id = None
+    headers = {}
     created_doc_id = None
     conv1_id = None
     conv2_id = None
 
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            signup_res = await ac.post(
+                "/api/auth/signup",
+                json={
+                    "full_name": "E2E Citizen User",
+                    "email": email,
+                    "phone_number": phone,
+                    "country_code": "+91",
+                    "password": "StrongPassword@123",
+                    "confirm_password": "StrongPassword@123",
+                },
+            )
+            assert signup_res.status_code == 201
+            signup_data = signup_res.json()
+            user_id = signup_data["user"]["id"]
+            headers = {"Authorization": f"Bearer {signup_data['access_token']}"}
+
             # ── Test A & C: Upload a real PDF and verify permanent DOC-XXXXX ID & indexing ──
             pdf_bytes = _create_real_pdf_bytes(
                 "MAHARASHTRA SOLAR IRRIGATION SUBSIDY RESOLUTION",
@@ -69,7 +93,7 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
             )
 
             files = {"file": ("Solar-Pump-Subsidy-2026.pdf", io.BytesIO(pdf_bytes), "application/pdf")}
-            up_res = await ac.post("/api/documents/upload?wait=true", files=files)
+            up_res = await ac.post("/api/documents/upload?wait=true", files=files, headers=headers)
             assert up_res.status_code == 200
             up_data = up_res.json()
 
@@ -81,19 +105,20 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
 
             # Verify duplicate upload returns same permanent DOC-ID without duplicating
             dup_files = {"file": ("Solar-Pump-Subsidy-2026.pdf", io.BytesIO(pdf_bytes), "application/pdf")}
-            dup_res = await ac.post("/api/documents/upload?wait=true", files=dup_files)
+            dup_res = await ac.post("/api/documents/upload?wait=true", files=dup_files, headers=headers)
             assert dup_res.status_code == 200
             assert dup_res.json()["duplicate"] is True
             assert dup_res.json()["doc_id"] == created_doc_id
 
             # Verify visible in Document Library listing
-            list_res = await ac.get(f"/api/documents?search={created_doc_id}")
+            list_res = await ac.get(f"/api/documents?search={created_doc_id}", headers=headers)
             assert list_res.status_code == 200
             assert any(d["doc_id"] == created_doc_id for d in list_res.json()["documents"])
 
             # ── Test B: Semantic & differently-worded question retrieval in Conversation 1 ──
             q1_res = await ac.post(
                 "/api/chat",
+                headers=headers,
                 json={
                     "query": "How much financial grant is approved for farmers under the solar pump scheme?",
                     "language": "en",
@@ -111,6 +136,7 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
             # ── Test D: Cross-conversation reuse WITHOUT re-uploading or selecting filename ──
             q2_res = await ac.post(
                 "/api/chat",
+                headers=headers,
                 json={
                     "query": "What is the maximum hectares land eligibility condition for solar pump subsidy?",
                     "language": "en",
@@ -125,20 +151,25 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
             assert any(c["doc_id"] == created_doc_id for c in q2_data["citations"])
 
             # ── Test E: Reopen Conversation 1 -> messages & document refs restored + follow-up ──
-            reopen_res = await ac.get(f"/api/conversations/{conv1_id}")
+            reopen_res = await ac.get(f"/api/conversations/{conv1_id}", headers=headers)
             assert reopen_res.status_code == 200
             reopen_data = reopen_res.json()
             assert len(reopen_data["messages"]) >= 2
             assert any(ad["doc_id"] == created_doc_id for ad in reopen_data["associated_documents"])
 
             # Rename conversation
-            ren_res = await ac.patch(f"/api/conversations/{conv1_id}", json={"title": "Solar Subsidy Discussion"})
+            ren_res = await ac.patch(
+                f"/api/conversations/{conv1_id}",
+                headers=headers,
+                json={"title": "Solar Subsidy Discussion"},
+            )
             assert ren_res.status_code == 200
             assert ren_res.json()["title"] == "Solar Subsidy Discussion"
 
             # Follow-up question inside reopened conversation
             followup_res = await ac.post(
                 "/api/chat",
+                headers=headers,
                 json={
                     "query": "When was this order dated?",
                     "conversation_id": conv1_id,
@@ -151,6 +182,7 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
             # ── Test F: Strict Zero-Hallucination on absent topic ──
             absent_res = await ac.post(
                 "/api/chat",
+                headers=headers,
                 json={
                     "query": "What is the capital of France and height of the Eiffel Tower?",
                     "language": "en",
@@ -159,15 +191,17 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
             assert absent_res.status_code == 200
             assert absent_res.json()["answer"] == UNAVAILABLE_MESSAGES["en"]
             assert absent_res.json()["citations"] == []
+            await ac.delete(f"/api/conversations/{absent_res.json()['conversation_id']}", headers=headers)
 
             # ── Test G: Delete document -> vectors purged, no longer retrieved, conv history preserved ──
-            del_res = await ac.delete(f"/api/documents/{created_doc_id}")
+            del_res = await ac.delete(f"/api/documents/{created_doc_id}", headers=headers)
             assert del_res.status_code == 200
             deleted_id = created_doc_id
             created_doc_id = None
 
             after_del_res = await ac.post(
                 "/api/chat",
+                headers=headers,
                 json={
                     "query": "What is the Kusum-B solar agricultural pump Rs. 75,000 DBT subsidy rule?",
                     "language": "en",
@@ -177,10 +211,10 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
             assert after_del_res.status_code == 200
             ans_after_del = after_del_res.json()["answer"]
             assert "75,000" not in ans_after_del
-            await ac.delete(f"/api/conversations/{after_del_res.json()['conversation_id']}")
+            await ac.delete(f"/api/conversations/{after_del_res.json()['conversation_id']}", headers=headers)
 
             # Verify Conversation 1 still loads cleanly and marks deleted document as unavailable
-            reopen_after_del = await ac.get(f"/api/conversations/{conv1_id}")
+            reopen_after_del = await ac.get(f"/api/conversations/{conv1_id}", headers=headers)
             assert reopen_after_del.status_code == 200
             deleted_refs = [ad for ad in reopen_after_del.json()["associated_documents"] if ad["doc_id"] == deleted_id]
             assert len(deleted_refs) == 1
@@ -188,9 +222,15 @@ async def test_full_end_to_end_document_library_and_rag_workflows():
 
     finally:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            if conv1_id:
-                await ac.delete(f"/api/conversations/{conv1_id}")
-            if conv2_id:
-                await ac.delete(f"/api/conversations/{conv2_id}")
-            if created_doc_id:
-                await ac.delete(f"/api/documents/{created_doc_id}")
+            if headers:
+                if conv1_id:
+                    await ac.delete(f"/api/conversations/{conv1_id}", headers=headers)
+                if conv2_id:
+                    await ac.delete(f"/api/conversations/{conv2_id}", headers=headers)
+                if created_doc_id:
+                    await ac.delete(f"/api/documents/{created_doc_id}", headers=headers)
+        if user_id is not None:
+            async with async_session_factory() as s:
+                await s.execute(delete(UserSession).where(UserSession.user_id == user_id))
+                await s.execute(delete(User).where(User.id == user_id))
+                await s.commit()

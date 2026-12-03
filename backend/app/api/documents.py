@@ -13,10 +13,12 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Qu
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_user
 from app.core.config import settings
 from app.core.security import compute_file_hash, sanitize_filename, validate_pdf_upload
 from app.database import crud
 from app.database.engine import async_session_factory, get_session
+from app.database.models import User
 from app.ingestion.pipeline import IngestionPipeline
 
 logger = logging.getLogger("gr_sarthi.api.documents")
@@ -24,7 +26,13 @@ logger = logging.getLogger("gr_sarthi.api.documents")
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
 
-async def _run_background_ingest(filepath: str, filename: str, doc_id: str, force_reprocess: bool = False):
+async def _run_background_ingest(
+    filepath: str,
+    filename: str,
+    doc_id: str,
+    force_reprocess: bool = False,
+    user_id: Optional[int] = None,
+):
     """Background task for async PDF ingestion without blocking request."""
     async with async_session_factory() as session:
         try:
@@ -35,6 +43,7 @@ async def _run_background_ingest(filepath: str, filename: str, doc_id: str, forc
                 session=session,
                 existing_doc_id=doc_id,
                 force_reprocess=force_reprocess,
+                user_id=user_id,
             )
         except Exception as e:
             logger.error(f"Background ingestion failed for [{doc_id}] {filename}: {e}")
@@ -45,12 +54,13 @@ async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     wait: bool = Query(False, description="Wait for synchronous indexing before returning"),
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
     """
-    Upload a government resolution PDF into the centralized Document Library.
+    Upload a government resolution PDF into the user's isolated Document Library.
     - Validates file size and %PDF signature.
-    - Computes SHA-256 hash to prevent duplicate documents & vectors.
+    - Computes SHA-256 hash to prevent duplicate documents & vectors per user.
     - Assigns a permanent sequential Document ID (DOC-10001...).
     - Handles version updates if the same filename is re-uploaded with changed content.
     """
@@ -59,11 +69,11 @@ async def upload_document(
     file_size = len(content)
     orig_filename = file.filename or "uploaded_gr.pdf"
 
-    # 1. Duplicate check BEFORE creating a duplicate record or saving duplicate file
-    existing_by_hash = await crud.get_document_by_hash(session, file_hash)
+    # 1. Duplicate check BEFORE creating a duplicate record or saving duplicate file (per user)
+    existing_by_hash = await crud.get_document_by_hash(session, file_hash, user_id=current_user.id)
     if existing_by_hash:
         if existing_by_hash.status == "indexed":
-            logger.info(f"Duplicate upload avoided: returning {existing_by_hash.doc_id}")
+            logger.info(f"Duplicate upload avoided for user {current_user.id}: returning {existing_by_hash.doc_id}")
             return {
                 "doc_id": existing_by_hash.doc_id,
                 "filename": existing_by_hash.filename,
@@ -92,6 +102,7 @@ async def upload_document(
                 session=session,
                 existing_doc_id=existing_by_hash.doc_id,
                 force_reprocess=True,
+                user_id=current_user.id,
             )
             return {**doc.to_dict(), "duplicate": False, "message": "Document reprocessed and indexed."}
 
@@ -101,6 +112,7 @@ async def upload_document(
             filename=existing_by_hash.filename,
             doc_id=existing_by_hash.doc_id,
             force_reprocess=True,
+            user_id=current_user.id,
         )
         return {
             "doc_id": existing_by_hash.doc_id,
@@ -116,13 +128,13 @@ async def upload_document(
     upload_dir = Path(settings.pdf_upload_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
-    # Check if filename already exists with DIFFERENT hash (document update -> new version)
-    existing_by_name = await crud.get_document_by_filename(session, orig_filename)
+    # Check if filename already exists with DIFFERENT hash for this user (document update -> new version)
+    existing_by_name = await crud.get_document_by_filename(session, orig_filename, user_id=current_user.id)
     if existing_by_name:
         ver_num = (existing_by_name.current_version or 1) + 1
         stem = Path(safe_name).stem
         suffix = Path(safe_name).suffix
-        dest_path = upload_dir / f"{stem}_v{ver_num}_{int(time.time())}{suffix}"
+        dest_path = upload_dir / f"u{current_user.id}_{stem}_v{ver_num}_{int(time.time())}{suffix}"
         with open(dest_path, "wb") as f:
             f.write(content)
 
@@ -133,6 +145,7 @@ async def upload_document(
                 original_filename=orig_filename,
                 session=session,
                 existing_doc_id=existing_by_name.doc_id,
+                user_id=current_user.id,
             )
             return {**doc.to_dict(), "duplicate": False, "version_updated": True, "message": "New document version indexed."}
 
@@ -145,6 +158,7 @@ async def upload_document(
             filepath=str(dest_path),
             filename=orig_filename,
             doc_id=existing_by_name.doc_id,
+            user_id=current_user.id,
         )
         return {
             "doc_id": existing_by_name.doc_id,
@@ -155,7 +169,7 @@ async def upload_document(
             "message": f"Updated file uploaded for {existing_by_name.doc_id}. Re-indexing started.",
         }
 
-    dest_path = upload_dir / safe_name
+    dest_path = upload_dir / f"u{current_user.id}_{safe_name}"
     if dest_path.exists():
         stem = dest_path.stem
         suffix = dest_path.suffix
@@ -164,7 +178,7 @@ async def upload_document(
     with open(dest_path, "wb") as f:
         f.write(content)
 
-    # 3. Pre-register document with permanent DOC-XXXXX ID
+    # 3. Pre-register document with permanent DOC-XXXXX ID owned by current_user
     doc = await crud.create_document(
         session,
         filename=orig_filename,
@@ -174,6 +188,7 @@ async def upload_document(
         status="processing",
         processing_stage="uploaded",
         indexing_status="pending",
+        user_id=current_user.id,
     )
     await session.commit()
 
@@ -184,6 +199,7 @@ async def upload_document(
             original_filename=orig_filename,
             session=session,
             existing_doc_id=doc.doc_id,
+            user_id=current_user.id,
         )
         return {
             **indexed_doc.to_dict(),
@@ -197,6 +213,7 @@ async def upload_document(
         filepath=str(dest_path),
         filename=orig_filename,
         doc_id=doc.doc_id,
+        user_id=current_user.id,
     )
 
     return {
@@ -223,9 +240,10 @@ async def list_documents(
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """List centralized Document Library items with search, filtering, and sorting."""
+    """List user's isolated Document Library items with search, filtering, and sorting."""
     docs, total = await crud.list_documents(
         session=session,
         department_id=department_id,
@@ -238,6 +256,7 @@ async def list_documents(
         sort_order=sort_order,
         limit=limit,
         offset=offset,
+        user_id=current_user.id,
     )
     return {
         "documents": [d.to_dict() for d in docs],
@@ -248,18 +267,25 @@ async def list_documents(
 
 
 @router.get("/stats")
-async def get_dashboard_stats(session: AsyncSession = Depends(get_session)):
-    """Fetch live statistics for Document Library & Dashboard widgets."""
-    stats = await crud.get_document_stats(session)
+async def get_dashboard_stats(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Fetch live statistics for the authenticated user's Document Library & Dashboard widgets."""
+    stats = await crud.get_document_stats(session, user_id=current_user.id)
     departments = await crud.list_departments(session)
     stats["departments"] = [d.to_dict() for d in departments]
     return stats
 
 
 @router.get("/{doc_id}")
-async def get_document(doc_id: str, session: AsyncSession = Depends(get_session)):
-    """Get metadata, version history, and processing status for a document."""
-    doc = await crud.get_document_by_id(session, doc_id)
+async def get_document(
+    doc_id: str,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Get metadata, version history, and processing status for a document owned by the user."""
+    doc = await crud.get_document_by_id(session, doc_id, user_id=current_user.id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     data = doc.to_dict()
@@ -268,20 +294,30 @@ async def get_document(doc_id: str, session: AsyncSession = Depends(get_session)
 
 
 @router.get("/{doc_id}/pdf")
-async def serve_pdf(doc_id: str, session: AsyncSession = Depends(get_session)):
+async def serve_pdf(
+    doc_id: str,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
     """Serve PDF file directly for the in-browser PDF viewer."""
-    doc = await crud.get_document_by_id(session, doc_id)
+    doc = await crud.get_document_by_id(session, doc_id, user_id=current_user.id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    path = Path(doc.filepath)
+    path = Path(settings.pdf_upload_dir) / Path(doc.filepath).name
     if not path.exists():
-        # Also check fallback relative to pdf_upload_dir
         alt_path = Path(settings.pdf_upload_dir) / doc.filename
         if alt_path.exists():
             path = alt_path
         else:
-            raise HTTPException(status_code=404, detail="PDF file not found on disk")
+            try:
+                stored = Path(doc.filepath)
+                if stored.exists():
+                    path = stored
+                else:
+                    raise HTTPException(status_code=404, detail="PDF file not found on disk")
+            except OSError:
+                raise HTTPException(status_code=404, detail="PDF file not found on disk")
 
     return FileResponse(
         path=str(path),
@@ -291,9 +327,13 @@ async def serve_pdf(doc_id: str, session: AsyncSession = Depends(get_session)):
 
 
 @router.delete("/{doc_id}")
-async def delete_document(doc_id: str, session: AsyncSession = Depends(get_session)):
-    """Delete document, its chunks, associated FAISS vectors, and update conversation refs."""
-    doc = await crud.get_document_by_id(session, doc_id)
+async def delete_document(
+    doc_id: str,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Delete user's document, its chunks, associated FAISS vectors, and update conversation refs."""
+    doc = await crud.get_document_by_id(session, doc_id, user_id=current_user.id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -311,11 +351,11 @@ async def delete_document(doc_id: str, session: AsyncSession = Depends(get_sessi
     except Exception as e:
         logger.warning(f"Could not unlink file {doc.filepath}: {e}")
 
-    await crud.delete_document(session, doc.doc_id)
+    await crud.delete_document(session, doc.doc_id, user_id=current_user.id)
     await session.commit()
     await rebuild_bm25_index()
 
-    logger.info(f"Deleted document {doc.doc_id} ({doc.filename}) and purged vectors & chunks.")
+    logger.info(f"Deleted document {doc.doc_id} ({doc.filename}) for user {current_user.id}.")
     return {"status": "deleted", "doc_id": doc.doc_id}
 
 
@@ -324,20 +364,27 @@ async def reindex_document(
     doc_id: str,
     background_tasks: BackgroundTasks,
     wait: bool = Query(False),
+    current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """Trigger re-processing and re-indexing of an existing document."""
-    doc = await crud.get_document_by_id(session, doc_id)
+    """Trigger re-processing and re-indexing of an existing document owned by the user."""
+    doc = await crud.get_document_by_id(session, doc_id, user_id=current_user.id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    filepath = doc.filepath
+    filepath = str(Path(settings.pdf_upload_dir) / Path(doc.filepath).name)
     if not Path(filepath).exists():
         alt = Path(settings.pdf_upload_dir) / doc.filename
         if alt.exists():
             filepath = str(alt)
         else:
-            raise HTTPException(status_code=404, detail="Source PDF file not found on disk")
+            try:
+                if Path(doc.filepath).exists():
+                    filepath = doc.filepath
+                else:
+                    raise HTTPException(status_code=404, detail="Source PDF file not found on disk")
+            except OSError:
+                raise HTTPException(status_code=404, detail="Source PDF file not found on disk")
 
     doc.status = "processing"
     doc.processing_stage = "processing"
@@ -353,6 +400,7 @@ async def reindex_document(
             session=session,
             existing_doc_id=doc.doc_id,
             force_reprocess=True,
+            user_id=current_user.id,
         )
         return {**updated.to_dict(), "message": "Re-indexing completed"}
 
@@ -362,6 +410,7 @@ async def reindex_document(
         filename=doc.filename,
         doc_id=doc.doc_id,
         force_reprocess=True,
+        user_id=current_user.id,
     )
 
     return {"status": "processing", "doc_id": doc.doc_id, "message": "Re-indexing initiated"}

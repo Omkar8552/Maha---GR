@@ -12,8 +12,8 @@ export default function RootPage() {
   }, [router]);
 
   return (
-    <div className="h-screen w-full flex items-center justify-center bg-[#f8fafc] dark:bg-[#070b14]">
-      <div className="text-xs text-slate-400 animate-pulse">
+    <div className="h-screen w-full flex items-center justify-center bg-background text-foreground">
+      <div className="text-xs text-muted-foreground animate-pulse">
         Opening GR Sarthi...
       </div>
     </div>
